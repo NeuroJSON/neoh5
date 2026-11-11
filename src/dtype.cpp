@@ -1,0 +1,1061 @@
+/*
+ * NeoH5 - element types: decoding, encoding, layouts and conversion
+ * Copyright (C) 2026 Qianqian Fang <q.fang at neu.edu>
+ * License: BSD-3-Clause OR GPL-3.0-or-later
+ */
+#include "nh5.hpp"
+#include <cmath>
+#include <cstdlib>
+#include <limits>
+#include <algorithm>
+#include <type_traits>
+
+namespace nh5 {
+
+static const bool HOSTBE = [] {
+    u16 x = 1;
+    return *(u8*)&x == 0;
+}();
+
+/* in-memory vlen layouts (match HDF5's hvl_t and char*) */
+struct hvl {
+    size_t len;
+    void* p;
+};
+static const size_t VSTR_MSIZE = sizeof(char*);
+static const size_t VSEQ_MSIZE = sizeof(hvl);
+static size_t VFSIZE(int so) {
+    return 4 + so + 4;
+}
+
+/* ---------------------------------------------------------------- constructors */
+TypeP mkint(int bytes, bool sign, bool be) {
+    TypeP t(new Type());
+    t->cls = T_INT;
+    t->size = bytes;
+    t->sign = sign;
+    t->be = be;
+    t->prec = bytes * 8;
+    return t;
+}
+TypeP mkfloat(int bytes, bool be) {
+    TypeP t(new Type());
+    t->cls = T_FLOAT;
+    t->size = bytes;
+    t->be = be;
+    t->prec = bytes * 8;
+    t->norm = 2;
+    if (bytes == 8) {
+        t->epos = 52, t->esize = 11, t->mpos = 0, t->msize = 52, t->ebias = 1023, t->signpos = 63;
+    } else if (bytes == 4) {
+        t->epos = 23, t->esize = 8, t->mpos = 0, t->msize = 23, t->ebias = 127, t->signpos = 31;
+    } else if (bytes == 2) {
+        t->epos = 10, t->esize = 5, t->mpos = 0, t->msize = 10, t->ebias = 15, t->signpos = 15;
+    } else {
+        fail("unsupported float size %d", bytes);
+    }
+    return t;
+}
+TypeP mkstr(size_t n, bool vlen, u8 pad, u8 cset) {
+    TypeP t(new Type());
+    t->cls = T_STRING;
+    t->vstr = vlen;
+    t->size = vlen ? VSTR_MSIZE : n;
+    t->strpad = pad;
+    t->cset = cset;
+    t->prec = (u16)(8 * (vlen ? 1 : n));
+    return t;
+}
+TypeP clone(const TypeP& t) {
+    TypeP c(new Type(*t));
+    c->locked = false;
+    c->named = UNDEF;
+    c->nfile = nullptr;
+    return c;
+}
+
+bool Type::hasvlen() const {
+    if (isvlen()) {
+        return true;
+    }
+    if (cls == T_COMPOUND) {
+        for (size_t i = 0; i < fields.size(); i++)
+            if (fields[i].type->hasvlen()) {
+                return true;
+            }
+    }
+    if (cls == T_ARRAY) {
+        return base->hasvlen();
+    }
+    return false;
+}
+
+static void relayout(Type& t, bool tofile, int so) {
+    if (t.cls == T_STRING && t.vstr) {
+        t.size = tofile ? VFSIZE(so) : VSTR_MSIZE;
+    } else if (t.cls == T_VLEN) {
+        t.base = tofile ? fileLayout(t.base) : memLayout(t.base);
+        t.size = tofile ? VFSIZE(so) : VSEQ_MSIZE;
+    } else if (t.cls == T_ARRAY) {
+        t.base = tofile ? fileLayout(t.base) : memLayout(t.base);
+        u64 n = 1;
+        for (size_t i = 0; i < t.adims.size(); i++) {
+            n *= t.adims[i];
+        }
+        t.size = (size_t)(n * t.base->size);
+    } else if (t.cls == T_COMPOUND) {
+        std::vector<size_t> ord(t.fields.size());
+        for (size_t i = 0; i < ord.size(); i++) {
+            ord[i] = i;
+        }
+        std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) {
+            return t.fields[a].off < t.fields[b].off;
+        });
+        i64 delta = 0;
+        for (size_t k = 0; k < ord.size(); k++) {
+            Field& f = t.fields[ord[k]];
+            size_t old = f.type->size;
+            f.type = tofile ? fileLayout(f.type) : memLayout(f.type);
+            f.off = (size_t)((i64)f.off + delta);
+            delta += (i64)f.type->size - (i64)old;
+        }
+        t.size = (size_t)((i64)t.size + delta);
+    }
+}
+TypeP fileLayout(const TypeP& t) {
+    if (!t->hasvlen()) {
+        return t;
+    }
+    TypeP c(new Type(*t));
+    relayout(*c, true, 8);
+    return c;
+}
+TypeP memLayout(const TypeP& t) {
+    if (!t->hasvlen()) {
+        return t;
+    }
+    TypeP c(new Type(*t));
+    relayout(*c, false, 8);
+    return c;
+}
+size_t Type::fileSize() const {
+    if (!hasvlen()) {
+        return size;
+    }
+    TypeP c(new Type(*this));
+    relayout(*c, true, 8);
+    return c->size;
+}
+
+TypeP nativeOf(const TypeP& t) {
+    TypeP c(new Type(*t));
+    c->locked = false;
+    c->named = UNDEF;
+    switch (t->cls) {
+        case T_INT:
+        case T_BITS:
+        case T_FLOAT:
+        case T_TIME:
+            c->be = HOSTBE;
+            if (t->cls == T_FLOAT && t->size != 2 && t->size != 4 && t->size != 8) {
+                return mkfloat(8);
+            }
+            return c;
+        case T_ENUM:
+            c->base = nativeOf(t->base);
+            for (size_t i = 0; i < c->evals.size(); i++)
+                if (t->base->be != HOSTBE) {
+                    std::reverse(c->evals[i].begin(), c->evals[i].end());
+                }
+            return c;
+        case T_ARRAY:
+        case T_VLEN:
+            c->base = nativeOf(t->base);
+            relayout(*c, false, 8);
+            return c;
+        case T_COMPOUND: {
+            size_t off = 0, maxal = 1;
+            for (size_t i = 0; i < c->fields.size(); i++) {
+                TypeP ft = nativeOf(t->fields[i].type);
+                size_t al = ft->size;
+                const Type* b = ft.get();
+                while (b->cls == T_ARRAY) {
+                    b = b->base.get();
+                }
+                al = (b->cls == T_COMPOUND || b->cls == T_STRING || b->cls == T_OPAQUE) ? 1 : b->size;
+                if (b->isvlen()) {
+                    al = sizeof(void*);
+                }
+                if (b->cls == T_COMPOUND) {
+                    al = 8;
+                }
+                if (al > 8) {
+                    al = 8;
+                }
+                if (al == 0) {
+                    al = 1;
+                }
+                off = (off + al - 1) / al * al;
+                c->fields[i].off = off;
+                c->fields[i].type = ft;
+                off += ft->size;
+                maxal = std::max(maxal, al);
+            }
+            c->size = std::max<size_t>(1, (off + maxal - 1) / maxal * maxal);
+            return c;
+        }
+        default:
+            return memLayout(c);
+    }
+}
+
+bool same(const Type& a, const Type& b) {
+    if (a.cls != b.cls || a.size != b.size) {
+        return false;
+    }
+    switch (a.cls) {
+        case T_INT:
+        case T_BITS:
+            return a.be == b.be && (a.cls == T_BITS || a.sign == b.sign) && a.prec == b.prec && a.bitoff == b.bitoff;
+        case T_FLOAT:
+            return a.be == b.be && a.epos == b.epos && a.esize == b.esize && a.msize == b.msize && a.ebias == b.ebias;
+        case T_STRING:
+            return a.vstr == b.vstr && a.strpad == b.strpad && a.cset == b.cset;
+        case T_OPAQUE:
+            return a.tag == b.tag;
+        case T_REF:
+            return a.rtype == b.rtype;
+        case T_COMPOUND:
+            if (a.fields.size() != b.fields.size()) {
+                return false;
+            }
+            for (size_t i = 0; i < a.fields.size(); i++)
+                if (a.fields[i].name != b.fields[i].name || a.fields[i].off != b.fields[i].off || !same(*a.fields[i].type, *b.fields[i].type)) {
+                    return false;
+                }
+            return true;
+        case T_ENUM:
+            if (a.fields.size() != b.fields.size() || !same(*a.base, *b.base)) {
+                return false;
+            }
+            for (size_t i = 0; i < a.fields.size(); i++)
+                if (a.fields[i].name != b.fields[i].name || a.evals[i] != b.evals[i]) {
+                    return false;
+                }
+            return true;
+        case T_ARRAY:
+            return a.adims == b.adims && same(*a.base, *b.base);
+        case T_VLEN:
+            return same(*a.base, *b.base);
+        default:
+            return true;
+    }
+}
+
+std::string Type::desc() const {
+    static const char* nm[] = {"int", "float", "time", "string", "bitfield", "opaque", "compound", "reference", "enum", "vlen", "array"};
+    char b[64];
+    snprintf(b, sizeof(b), "%s%s%zu%s", (cls == T_INT && !sign) ? "u" : "", nm[cls], size, be ? "be" : "");
+    std::string s = b;
+    if (cls == T_STRING && vstr) {
+        s = "vlen-string";
+    }
+    if (cls == T_COMPOUND) {
+        s += "{";
+        for (size_t i = 0; i < fields.size(); i++) {
+            s += (i ? "," : "") + fields[i].name + ":" + fields[i].type->desc();
+        }
+        s += "}";
+    }
+    if (base) {
+        s += "<" + base->desc() + ">";
+    }
+    return s;
+}
+
+/* ---------------------------------------------------------------- decode/encode */
+static std::string padname(Rd& r, int ver) {
+    size_t s = r.pos();
+    std::string n = r.cstr();
+    if (ver < 3) {
+        size_t used = r.pos() - s;
+        r.skip(((used + 7) / 8 * 8 - used) > r.left() ? r.left() : (used + 7) / 8 * 8 - used);
+    }
+    return n;
+}
+
+TypeP decodeType(Rd& r, File* f) {
+    TypeP t(new Type());
+    u8 cv = r.u1();
+    int ver = cv >> 4;
+    t->cls = (TClass)(cv & 15);
+    u32 bf = (u32)r.u(3);
+    t->size = r.u4();
+    switch (t->cls) {
+        case T_INT:
+        case T_BITS:
+            t->be = bf & 1;
+            t->sign = (bf >> 3) & 1;
+            if (t->cls == T_BITS) {
+                t->sign = false;
+            }
+            t->bitoff = r.u2();
+            t->prec = r.u2();
+            break;
+        case T_FLOAT:
+            t->be = bf & 1;
+            if (bf & 0x40) {
+                fail("VAX floats unsupported");
+            }
+            t->pad = (bf >> 1) & 7;
+            t->norm = (bf >> 4) & 3;
+            t->signpos = (bf >> 8) & 0xff;
+            t->bitoff = r.u2();
+            t->prec = r.u2();
+            t->epos = r.u1();
+            t->esize = r.u1();
+            t->mpos = r.u1();
+            t->msize = r.u1();
+            t->ebias = r.u4();
+            break;
+        case T_TIME:
+            t->be = bf & 1;
+            t->prec = r.u2();
+            break;
+        case T_STRING:
+            t->strpad = bf & 15;
+            t->cset = (bf >> 4) & 15;
+            t->prec = (u16)(8 * t->size);
+            break;
+        case T_OPAQUE: {
+            size_t n = bf & 0xff;
+            std::string tg = r.str(n);
+            t->tag = std::string(tg.c_str());
+            break;
+        }
+        case T_COMPOUND: {
+            size_t nm = bf & 0xffff;
+            for (size_t i = 0; i < nm; i++) {
+                Field fl;
+                fl.name = padname(r, ver);
+                if (ver >= 3) {
+                    fl.off = (size_t)r.u(bytesfor(t->size));
+                } else {
+                    fl.off = r.u4();
+                }
+                std::vector<u64> ad;
+                if (ver == 1) {
+                    int nd = r.u1();
+                    r.skip(3 + 4 + 4);
+                    for (int k = 0; k < 4; k++) {
+                        u32 d = r.u4();
+                        if (k < nd) {
+                            ad.push_back(d);
+                        }
+                    }
+                }
+                fl.type = decodeType(r, f);
+                if (!ad.empty()) {
+                    TypeP a(new Type());
+                    a->cls = T_ARRAY;
+                    a->adims = ad;
+                    a->base = fl.type;
+                    u64 n = 1;
+                    for (size_t k = 0; k < ad.size(); k++) {
+                        n *= ad[k];
+                    }
+                    a->size = (size_t)(n * fl.type->size);
+                    fl.type = a;
+                }
+                t->fields.push_back(fl);
+            }
+            break;
+        }
+        case T_REF:
+            t->rtype = bf & 15;
+            break;
+        case T_ENUM: {
+            size_t nm = bf & 0xffff;
+            t->base = decodeType(r, f);
+            for (size_t i = 0; i < nm; i++) {
+                Field fl;
+                fl.name = padname(r, ver);
+                fl.off = 0;
+                fl.type = t->base;
+                t->fields.push_back(fl);
+            }
+            for (size_t i = 0; i < nm; i++) {
+                r.need(t->base->size);
+                t->evals.push_back(Bytes(r.p, r.p + t->base->size));
+                r.skip(t->base->size);
+            }
+            break;
+        }
+        case T_VLEN: {
+            int kind = bf & 15;
+            t->base = decodeType(r, f);
+            if (kind == 1) {
+                t->cls = T_STRING;
+                t->vstr = true;
+                t->strpad = (bf >> 4) & 15;
+                t->cset = (bf >> 8) & 15;
+                t->base.reset();
+            }
+            break;
+        }
+        case T_ARRAY: {
+            int nd = r.u1();
+            if (ver < 3) {
+                r.skip(3);
+            }
+            for (int k = 0; k < nd; k++) {
+                t->adims.push_back(r.u4());
+            }
+            if (ver < 3) {
+                r.skip(4 * nd);
+            }
+            t->base = decodeType(r, f);
+            break;
+        }
+        default:
+            fail("unsupported datatype class %d", t->cls);
+    }
+    return t;
+}
+
+TypeP decodeTypeMsg(const Bytes& raw, u8 msgflags, File* f) {
+    Rd r(raw.data(), raw.size(), f ? f->so : 8, f ? f->sl : 8);
+    if (msgflags & 2) {   // shared: a committed datatype
+        int v = r.u1();
+        int st = r.u1();
+        if (v == 1) {
+            r.skip(6);
+        }
+        if (v >= 2 && st == 1) {
+            fail("shared-message-table datatypes are not supported");
+        }
+        u64 a = r.addr();
+        NodeP n = f->node(a);
+        Msg* m = n->find(M_DTYPE);
+        if (!m) {
+            fail("committed datatype has no datatype message");
+        }
+        TypeP t = decodeTypeMsg(m->data, m->flags, f);
+        t->named = a;
+        t->nfile = f;
+        return t;
+    }
+    return decodeType(r, f);
+}
+
+void encodeType(Wr& w, const Type& t) {
+    int ver = 1;
+    if (t.cls == T_COMPOUND || t.cls == T_ENUM || t.cls == T_ARRAY) {
+        ver = 3;
+    }
+    u32 bf = 0;
+    int cls = t.cls;
+    if (t.cls == T_STRING && t.vstr) {
+        cls = T_VLEN;
+        bf = 1 | (t.strpad << 4) | (t.cset << 8);
+    }
+    switch (t.cls) {
+        case T_INT:
+            bf = (t.be ? 1 : 0) | (t.sign ? 8 : 0);
+            break;
+        case T_BITS:
+        case T_TIME:
+            bf = t.be ? 1 : 0;
+            break;
+        case T_FLOAT:
+            bf = (t.be ? 1 : 0) | ((t.pad & 7) << 1) | ((t.norm & 3) << 4) | (t.signpos << 8);
+            break;
+        case T_STRING:
+            if (!t.vstr) {
+                bf = t.strpad | (t.cset << 4);
+            }
+            break;
+        case T_OPAQUE:
+            bf = (u32)((t.tag.size() + 1 + 7) / 8 * 8);
+            break;
+        case T_COMPOUND:
+        case T_ENUM:
+            bf = (u32)t.fields.size();
+            break;
+        case T_REF:
+            bf = t.rtype;
+            break;
+        case T_VLEN:
+            bf = 0;
+            break;
+        default:
+            break;
+    }
+    w.u1(cls | (ver << 4));
+    w.u(bf, 3);
+    w.u4(t.size);
+    switch (t.cls) {
+        case T_INT:
+        case T_BITS:
+            w.u2(t.bitoff);
+            w.u2(t.prec ? t.prec : 8 * t.size);
+            break;
+        case T_FLOAT:
+            w.u2(t.bitoff);
+            w.u2(t.prec ? t.prec : 8 * t.size);
+            w.u1(t.epos);
+            w.u1(t.esize);
+            w.u1(t.mpos);
+            w.u1(t.msize);
+            w.u4(t.ebias);
+            break;
+        case T_TIME:
+            w.u2(t.prec);
+            break;
+        case T_OPAQUE: {
+            w.raw(t.tag);
+            w.zeros(bf - t.tag.size());
+            break;
+        }
+        case T_COMPOUND:
+            for (size_t i = 0; i < t.fields.size(); i++) {
+                w.raw(t.fields[i].name);
+                w.u1(0);
+                w.u(t.fields[i].off, bytesfor(t.size));
+                encodeType(w, *t.fields[i].type);
+            }
+            break;
+        case T_ENUM:
+            encodeType(w, *t.base);
+            for (size_t i = 0; i < t.fields.size(); i++) {
+                w.raw(t.fields[i].name);
+                w.u1(0);
+            }
+            for (size_t i = 0; i < t.evals.size(); i++) {
+                w.raw(t.evals[i].data(), t.evals[i].size());
+            }
+            break;
+        case T_STRING:
+            if (t.vstr) {
+                TypeP c = mkint(1, false);
+                encodeType(w, *c);
+            }
+            break;
+        case T_VLEN:
+            encodeType(w, *t.base);
+            break;
+        case T_ARRAY:
+            w.u1(t.adims.size());
+            for (size_t i = 0; i < t.adims.size(); i++) {
+                w.u4(t.adims[i]);
+            }
+            encodeType(w, *t.base);
+            break;
+        default:
+            break;
+    }
+}
+
+/* ---------------------------------------------------------------- numeric conversion */
+static float half2f(u16 h) {
+    u32 s = (h >> 15) & 1, e = (h >> 10) & 31, m = h & 1023, o;
+    if (e == 0) {
+        if (m == 0) {
+            o = s << 31;
+        } else {
+            e = 127 - 15 + 1;
+            while (!(m & 1024)) {
+                m <<= 1;
+                e--;
+            }
+            m &= 1023;
+            o = (s << 31) | (e << 23) | (m << 13);
+        }
+    } else if (e == 31) {
+        o = (s << 31) | (255u << 23) | (m << 13);
+    } else {
+        o = (s << 31) | ((e - 15 + 127) << 23) | (m << 13);
+    }
+    float f;
+    memcpy(&f, &o, 4);
+    return f;
+}
+static u16 f2half(float f) {
+    u32 x;
+    memcpy(&x, &f, 4);
+    u32 s = (x >> 16) & 0x8000;
+    int e = (int)((x >> 23) & 255) - 127 + 15;
+    u32 m = x & 0x7fffff;
+    if (((x >> 23) & 255) == 255) {
+        return (u16)(s | 0x7c00 | (m ? 0x200 : 0));
+    }
+    if (e >= 31) {
+        return (u16)(s | 0x7c00);
+    }
+    if (e <= 0) {
+        if (e < -10) {
+            return (u16)s;
+        }
+        m |= 0x800000;
+        u32 sh = 14 - e;
+        u32 r = m >> sh;
+        if ((m >> (sh - 1)) & 1) {
+            r++;
+        }
+        return (u16)(s | r);
+    }
+    u32 r = (s | (e << 10) | (m >> 13));
+    if (m & 0x1000) {
+        r++;
+    }
+    return (u16)r;
+}
+
+template<class D, class S> static inline D clampcv(S v) {
+    if (std::is_floating_point<D>::value) {
+        return (D)v;
+    }
+    if (std::is_floating_point<S>::value) {
+        double d = (double)v;
+        if (d != d) {
+            return 0;
+        }
+        if (d >= (double)std::numeric_limits<D>::max()) {
+            return std::numeric_limits<D>::max();
+        }
+        if (d <= (double)std::numeric_limits<D>::min()) {
+            return std::numeric_limits<D>::min();
+        }
+        return (D)v;
+    }
+    // integer -> integer with clamping
+    if (std::is_signed<S>::value) {
+        i64 x = (i64)v;
+        if (!std::is_signed<D>::value) {
+            if (x < 0) {
+                return 0;
+            }
+            if ((u64)x > (u64)std::numeric_limits<D>::max()) {
+                return std::numeric_limits<D>::max();
+            }
+            return (D)x;
+        }
+        if (x > (i64)std::numeric_limits<D>::max()) {
+            return std::numeric_limits<D>::max();
+        }
+        if (x < (i64)std::numeric_limits<D>::min()) {
+            return std::numeric_limits<D>::min();
+        }
+        return (D)x;
+    }
+    u64 x = (u64)v;
+    if (x > (u64)std::numeric_limits<D>::max()) {
+        return std::numeric_limits<D>::max();
+    }
+    return (D)x;
+}
+
+typedef void (*NumFn)(const u8*, size_t, u8*, size_t, size_t);
+template<class S, class D> static void numcv(const u8* s, size_t ss, u8* d, size_t ds, size_t n) {
+    for (size_t i = 0; i < n; i++, s += ss, d += ds) {
+        S v;
+        memcpy(&v, s, sizeof(S));
+        D o = clampcv<D, S>(v);
+        memcpy(d, &o, sizeof(D));
+    }
+}
+#define NROW(S) {numcv<S,int8_t>,numcv<S,uint8_t>,numcv<S,int16_t>,numcv<S,uint16_t>,numcv<S,int32_t>,numcv<S,uint32_t>,numcv<S,int64_t>,numcv<S,uint64_t>,numcv<S,float>,numcv<S,double>}
+static const NumFn NUMTAB[10][10] = {NROW(int8_t), NROW(uint8_t), NROW(int16_t), NROW(uint16_t), NROW(int32_t), NROW(uint32_t), NROW(int64_t), NROW(uint64_t), NROW(float), NROW(double)};
+
+static int numidx(const Type& t) {
+    const Type* b = &t;
+    if (b->cls == T_ENUM) {
+        b = b->base.get();
+    }
+    if (b->cls == T_INT || b->cls == T_BITS) {
+        if (b->size != 1 && b->size != 2 && b->size != 4 && b->size != 8) {
+            return -1;
+        }
+        return 2 * log2floor(b->size) + (b->sign && b->cls == T_INT ? 0 : 1);
+    }
+    if (b->cls == T_FLOAT) {
+        if (b->size == 4 && b->esize == 8 && b->msize == 23) {
+            return 8;
+        }
+        if (b->size == 8 && b->esize == 11 && b->msize == 52) {
+            return 9;
+        }
+        if (b->size == 2) {
+            return 10;    // half: routed via float
+        }
+    }
+    return -1;
+}
+
+static void bswapN(u8* p, size_t esz, size_t stride, size_t n) {
+    for (size_t i = 0; i < n; i++, p += stride) {
+        std::reverse(p, p + esz);
+    }
+}
+
+static void numconv(const Type& st, const u8* s, size_t ss, const Type& dt, u8* d, size_t ds, size_t n) {
+    int si = numidx(st), di = numidx(dt);
+    if (si < 0 || di < 0) {
+        fail("unsupported numeric conversion %s -> %s", st.desc().c_str(), dt.desc().c_str());
+    }
+    const Type& sb = st.cls == T_ENUM ? *st.base : st;
+    const Type& db = dt.cls == T_ENUM ? *dt.base : dt;
+    bool sswap = sb.be != HOSTBE, dswap = db.be != HOSTBE;
+    // simple identity / byte-swap fast path
+    if (si == di && si != 10) {
+        if (ss == st.size && ds == dt.size) {
+            memcpy(d, s, n * st.size);
+        } else
+            for (size_t i = 0; i < n; i++) {
+                memcpy(d + i * ds, s + i * ss, st.size);
+            }
+        if (sswap != dswap) {
+            bswapN(d, dt.size, ds, n);
+        }
+        return;
+    }
+    const size_t BLK = 4096;
+    Bytes tmp, tmp2;
+    for (size_t o = 0; o < n; o += BLK) {
+        size_t m = std::min(BLK, n - o);
+        const u8* sp = s + o * ss;
+        size_t sst = ss;
+        if (sswap || si == 10) {
+            tmp.resize(m * (si == 10 ? 4 : sb.size));
+            for (size_t i = 0; i < m; i++) {
+                const u8* q = sp + i * ss;
+                if (si == 10) {
+                    u16 h = sswap ? (u16)((q[0] << 8) | q[1]) : (u16)(q[0] | (q[1] << 8));
+                    float f = half2f(h);
+                    memcpy(&tmp[i * 4], &f, 4);
+                } else {
+                    memcpy(&tmp[i * sb.size], q, sb.size);
+                }
+            }
+            if (sswap && si != 10) {
+                bswapN(&tmp[0], sb.size, sb.size, m);
+            }
+            sp = tmp.data();
+            sst = si == 10 ? 4 : sb.size;
+        }
+        int s2 = si == 10 ? 8 : si, d2 = di == 10 ? 8 : di;
+        u8* dp = d + o * ds;
+        if (di == 10 || dswap) {
+            size_t esz = di == 10 ? 4 : db.size;
+            tmp2.resize(m * esz);
+            NUMTAB[s2][d2](sp, sst, &tmp2[0], esz, m);
+            for (size_t i = 0; i < m; i++) {
+                u8* q = dp + i * ds;
+                if (di == 10) {
+                    float f;
+                    memcpy(&f, &tmp2[i * 4], 4);
+                    u16 h = f2half(f);
+                    q[dswap ? 1 : 0] = (u8)h;
+                    q[dswap ? 0 : 1] = (u8)(h >> 8);
+                } else {
+                    memcpy(q, &tmp2[i * esz], esz);
+                    std::reverse(q, q + esz);
+                }
+            }
+        } else {
+            NUMTAB[s2][d2](sp, sst, dp, ds, m);
+        }
+    }
+}
+
+/* ---------------------------------------------------------------- generic conversion */
+static bool isnum(const Type& t) {
+    return t.cls == T_INT || t.cls == T_FLOAT || t.cls == T_BITS || (t.cls == T_ENUM);
+}
+
+bool convertible(const Type& a, const Type& b) {
+    if (isnum(a) && isnum(b)) {
+        return numidx(a) >= 0 && numidx(b) >= 0;
+    }
+    if (a.cls == T_STRING && b.cls == T_STRING) {
+        return true;
+    }
+    if (a.cls == T_COMPOUND && b.cls == T_COMPOUND) {
+        return true;
+    }
+    if (a.cls == T_ARRAY && b.cls == T_ARRAY) {
+        return convertible(*a.base, *b.base);
+    }
+    if (a.cls == T_VLEN && b.cls == T_VLEN) {
+        return convertible(*a.base, *b.base);
+    }
+    return a.cls == b.cls;
+}
+
+static void strcopy(const Type& st, const u8* s, size_t slen, const Type& dt, u8* d) {
+    size_t n = slen;
+    if (st.vstr || st.strpad == 0 || st.strpad == 1) {
+        const void* z = memchr(s, 0, slen);
+        if (z) {
+            n = (const u8*)z - s;
+        }
+    } else
+        while (n && s[n - 1] == ' ') {
+            n--;
+        }
+    size_t cap = dt.size;
+    if (dt.strpad == 0 && n >= cap) {
+        n = cap ? cap - 1 : 0;
+    }
+    if (n > cap) {
+        n = cap;
+    }
+    memcpy(d, s, n);
+    memset(d + n, dt.strpad == 2 ? ' ' : 0, cap - n);
+}
+
+struct Ctx {
+    File* f;
+    bool sf, df;
+};
+
+static void cvt(Ctx& c, const Type& st, const u8* s, size_t ss, const Type& dt, u8* d, size_t ds, size_t n);
+
+static void vlenRead(Ctx& c, const u8* s, u64& len, Bytes& obj) {
+    len = getle(s, 4);
+    int so = c.f ? c.f->so : 8;
+    u64 a = getle(s + 4, so);
+    u32 idx = (u32)getle(s + 4 + so, 4);
+    obj.clear();
+    if (len == 0 && (a == 0 || a == UNDEF >> (64 - 8 * so))) {
+        return;
+    }
+    if (a == 0 && idx == 0) {
+        return;
+    }
+    obj = c.f->gget(a, idx);
+}
+static void vlenWrite(Ctx& c, u8* d, u64 len, const u8* data, size_t nbytes, bool isnull) {
+    int so = c.f->so;
+    if (isnull) {
+        memset(d, 0, 4 + so + 4);
+        return;
+    }
+    u64 col;
+    u32 idx;
+    c.f->gput(data, nbytes, col, idx);
+    putle(d, len, 4);
+    putle(d + 4, col, so);
+    putle(d + 4 + so, idx, 4);
+}
+
+static void cvt(Ctx& c, const Type& st, const u8* s, size_t ss, const Type& dt, u8* d, size_t ds, size_t n) {
+    if (!n) {
+        return;
+    }
+    if (!st.hasvlen() && !dt.hasvlen() && same(st, dt)) {
+        if (ss == st.size && ds == dt.size) {
+            memcpy(d, s, n * st.size);
+        } else
+            for (size_t i = 0; i < n; i++) {
+                memcpy(d + i * ds, s + i * ss, st.size);
+            }
+        return;
+    }
+    if (st.cls == T_ENUM && dt.cls == T_ENUM) {   // map by name
+        Bytes sv(st.base->size);
+        for (size_t i = 0; i < n; i++) {
+            const u8* q = s + i * ss;
+            size_t k = 0;
+            for (; k < st.evals.size(); k++)
+                if (!memcmp(st.evals[k].data(), q, st.base->size)) {
+                    break;
+                }
+            size_t j = 0;
+            if (k < st.evals.size())
+                for (; j < dt.fields.size(); j++)
+                    if (dt.fields[j].name == st.fields[k].name) {
+                        break;
+                    }
+            if (k < st.evals.size() && j < dt.fields.size()) {
+                memcpy(d + i * ds, dt.evals[j].data(), dt.base->size);
+            } else {
+                memset(d + i * ds, 0xff, dt.size);
+            }
+        }
+        return;
+    }
+    if (isnum(st) && isnum(dt)) {
+        numconv(st, s, ss, dt, d, ds, n);
+        return;
+    }
+    if (st.cls == T_STRING && dt.cls == T_STRING) {
+        for (size_t i = 0; i < n; i++) {
+            const u8* q = s + i * ss;
+            u8* o = d + i * ds;
+            const u8* src = q;
+            size_t slen = st.size;
+            Bytes obj;
+            char* mp = nullptr;
+            bool isnull = false;
+            if (st.vstr) {
+                if (c.sf) {
+                    u64 len;
+                    vlenRead(c, q, len, obj);
+                    src = obj.data();
+                    slen = std::min<u64>(len, obj.size());
+                    isnull = obj.empty() && getle(q + 4, c.f->so) == 0;
+                } else {
+                    memcpy(&mp, q, sizeof(char*));
+                    src = (const u8*)mp;
+                    slen = mp ? strlen(mp) : 0;
+                    isnull = !mp;
+                }
+            }
+            if (dt.vstr) {
+                size_t len = slen;
+                if (!st.vstr) {
+                    Type tmp = dt;
+                    tmp.vstr = false;
+                    tmp.size = slen + 1;
+                    tmp.strpad = 1;
+                    Bytes b(slen + 1);
+                    strcopy(st, src, slen, tmp, &b[0]);
+                    len = strlen((char*)b.data());
+                    obj.assign(b.begin(), b.begin() + len);
+                    src = obj.data();
+                } else {
+                    const void* z = memchr(src, 0, slen);
+                    if (z) {
+                        len = (const u8*)z - src;
+                    }
+                }
+                if (c.df) {
+                    vlenWrite(c, o, len, src, len, isnull);
+                } else {
+                    char* p = nullptr;
+                    if (!isnull) {
+                        p = (char*)malloc(len + 1);
+                        memcpy(p, src, len);
+                        p[len] = 0;
+                    }
+                    memcpy(o, &p, sizeof(char*));
+                }
+            } else {
+                strcopy(st, src ? src : (const u8*)"", slen, dt, o);
+            }
+        }
+        return;
+    }
+    if (st.cls == T_COMPOUND && dt.cls == T_COMPOUND) {
+        for (size_t j = 0; j < dt.fields.size(); j++) {
+            const Field& df = dt.fields[j];
+            for (size_t k = 0; k < st.fields.size(); k++)
+                if (st.fields[k].name == df.name) {
+                    cvt(c, *st.fields[k].type, s + st.fields[k].off, ss, *df.type, d + df.off, ds, n);
+                    break;
+                }
+        }
+        return;
+    }
+    if (st.cls == T_ARRAY && dt.cls == T_ARRAY) {
+        u64 m = 1;
+        for (size_t k = 0; k < st.adims.size(); k++) {
+            m *= st.adims[k];
+        }
+        u64 m2 = dt.size / dt.base->size;
+        if (m2 < m) {
+            m = m2;
+        }
+        for (size_t i = 0; i < n; i++) {
+            cvt(c, *st.base, s + i * ss, st.base->size, *dt.base, d + i * ds, dt.base->size, (size_t)m);
+        }
+        return;
+    }
+    if (st.cls == T_VLEN && dt.cls == T_VLEN) {
+        for (size_t i = 0; i < n; i++) {
+            const u8* q = s + i * ss;
+            u8* o = d + i * ds;
+            u64 len;
+            Bytes obj;
+            const u8* src;
+            if (c.sf) {
+                vlenRead(c, q, len, obj);
+                src = obj.data();
+            } else {
+                hvl h;
+                memcpy(&h, q, sizeof(h));
+                len = h.len;
+                src = (const u8*)h.p;
+            }
+            if (c.df) {
+                Bytes b((size_t)(len * dt.base->size));
+                Ctx c2 = c;
+                c2.df = true;
+                cvt(c2, *st.base, src, st.base->size, *dt.base, b.data(), dt.base->size, (size_t)len);
+                vlenWrite(c, o, len, b.data(), b.size(), false);
+            } else {
+                hvl h;
+                h.len = (size_t)len;
+                h.p = len ? malloc((size_t)(len * dt.base->size)) : nullptr;
+                if (len) {
+                    memset(h.p, 0, (size_t)(len * dt.base->size));
+                }
+                cvt(c, *st.base, src, st.base->size, *dt.base, (u8*)h.p, dt.base->size, (size_t)len);
+                memcpy(o, &h, sizeof(h));
+            }
+        }
+        return;
+    }
+    if (st.cls == dt.cls && (st.cls == T_OPAQUE || st.cls == T_REF || st.cls == T_BITS || st.cls == T_TIME)) {
+        size_t m = std::min(st.size, dt.size);
+        for (size_t i = 0; i < n; i++) {
+            memcpy(d + i * ds, s + i * ss, m);
+            if (dt.size > m) {
+                memset(d + i * ds + m, 0, dt.size - m);
+            }
+        }
+        return;
+    }
+    fail("no conversion path %s -> %s", st.desc().c_str(), dt.desc().c_str());
+}
+
+void Conv::run(const Type& st, const u8* s, const Type& dt, u8* d, size_t n) {
+    Ctx c;
+    c.f = f;
+    c.sf = srcfile;
+    c.df = dstfile;
+    if ((srcfile || dstfile) && !f && (st.hasvlen() || dt.hasvlen())) {
+        fail("vlen conversion requires a file");
+    }
+    cvt(c, st, s, st.size, dt, d, dt.size, n);
+}
+
+void reclaim(const Type& t, u8* buf, size_t n) {
+    if (!t.hasvlen() || !buf) {
+        return;
+    }
+    for (size_t i = 0; i < n; i++) {
+        u8* p = buf + i * t.size;
+        if (t.cls == T_STRING) {
+            char* s;
+            memcpy(&s, p, sizeof(s));
+            free(s);
+            memset(p, 0, sizeof(s));
+        } else if (t.cls == T_VLEN) {
+            hvl h;
+            memcpy(&h, p, sizeof(h));
+            reclaim(*t.base, (u8*)h.p, h.len);
+            free(h.p);
+            memset(p, 0, sizeof(h));
+        } else if (t.cls == T_COMPOUND) {
+            for (size_t k = 0; k < t.fields.size(); k++) {
+                reclaim(*t.fields[k].type, p + t.fields[k].off, 1);
+            }
+        } else if (t.cls == T_ARRAY) {
+            reclaim(*t.base, p, t.size / t.base->size);
+        }
+    }
+}
+
+} // namespace nh5

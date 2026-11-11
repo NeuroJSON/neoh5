@@ -1,0 +1,874 @@
+/*
+ * NeoH5 - file layer: byte I/O, superblock, object headers, global heap
+ * Copyright (C) 2026 Qianqian Fang <q.fang at neu.edu>
+ * License: BSD-3-Clause OR GPL-3.0-or-later
+ */
+#include "nh5.hpp"
+#include <cstdarg>
+#include <cstdio>
+#include <algorithm>
+#include <fcntl.h>
+#include <sys/stat.h>
+#ifdef _WIN32
+    #include <io.h>
+    #include <windows.h>
+#else
+    #include <unistd.h>
+    #include <sys/mman.h>
+#endif
+
+namespace nh5 {
+
+static const u8 SIG[8] = {0x89, 'H', 'D', 'F', '\r', '\n', 0x1a, '\n'};
+
+void fail(const char* fmt, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    throw Error(buf);
+}
+
+/* ---------------------------------------------------------------- checksums */
+#define ROT(x,k) (((x)<<(k)) | ((x)>>(32-(k))))
+u32 lookup3(const void* data, size_t length, u32 initval) {
+    const u8* k = (const u8*)data;
+    u32 a, b, c;
+    a = b = c = 0xdeadbeef + ((u32)length) + initval;
+    while (length > 12) {
+        a += k[0] + ((u32)k[1] << 8) + ((u32)k[2] << 16) + ((u32)k[3] << 24);
+        b += k[4] + ((u32)k[5] << 8) + ((u32)k[6] << 16) + ((u32)k[7] << 24);
+        c += k[8] + ((u32)k[9] << 8) + ((u32)k[10] << 16) + ((u32)k[11] << 24);
+        a -= c;
+        a ^= ROT(c, 4);
+        c += b;
+        b -= a;
+        b ^= ROT(a, 6);
+        a += c;
+        c -= b;
+        c ^= ROT(b, 8);
+        b += a;
+        a -= c;
+        a ^= ROT(c, 16);
+        c += b;
+        b -= a;
+        b ^= ROT(a, 19);
+        a += c;
+        c -= b;
+        c ^= ROT(b, 4);
+        b += a;
+        length -= 12;
+        k += 12;
+    }
+    switch (length) {
+        case 12: c += ((u32)k[11]) << 24; /* fallthrough */
+        case 11: c += ((u32)k[10]) << 16; /* fallthrough */
+        case 10: c += ((u32)k[9]) << 8; /* fallthrough */
+        case 9: c += k[8]; /* fallthrough */
+        case 8: b += ((u32)k[7]) << 24; /* fallthrough */
+        case 7: b += ((u32)k[6]) << 16; /* fallthrough */
+        case 6: b += ((u32)k[5]) << 8; /* fallthrough */
+        case 5: b += k[4]; /* fallthrough */
+        case 4: a += ((u32)k[3]) << 24; /* fallthrough */
+        case 3: a += ((u32)k[2]) << 16; /* fallthrough */
+        case 2: a += ((u32)k[1]) << 8; /* fallthrough */
+        case 1: a += k[0];
+            break;
+        case 0: return c;
+    }
+    c ^= b;
+    c -= ROT(b, 14);
+    a ^= c;
+    a -= ROT(c, 11);
+    b ^= a;
+    b -= ROT(a, 25);
+    c ^= b;
+    c -= ROT(b, 16);
+    a ^= c;
+    a -= ROT(c, 4);
+    b ^= a;
+    b -= ROT(a, 14);
+    c ^= b;
+    c -= ROT(b, 24);
+    return c;
+}
+
+u32 fletcher32(const u8* data, size_t _len) {
+    size_t len = _len / 2;
+    u32 s1 = 0, s2 = 0;
+    while (len) {
+        size_t t = len > 360 ? 360 : len;
+        len -= t;
+        do {
+            s1 += (u32)(((u16)data[0]) << 8) | ((u16)data[1]);
+            data += 2;
+            s2 += s1;
+        } while (--t);
+        s1 = (s1 & 0xffff) + (s1 >> 16);
+        s2 = (s2 & 0xffff) + (s2 >> 16);
+    }
+    if (_len % 2) {
+        s1 += (u32)(((u16) * data) << 8);
+        s2 += s1;
+        s1 = (s1 & 0xffff) + (s1 >> 16);
+        s2 = (s2 & 0xffff) + (s2 >> 16);
+    }
+    s1 = (s1 & 0xffff) + (s1 >> 16);
+    s2 = (s2 & 0xffff) + (s2 >> 16);
+    return (s2 << 16) | s1;
+}
+
+/* ---------------------------------------------------------------- raw I/O */
+static void preadAll(int fd, void* buf, size_t n, u64 off) {
+    u8* p = (u8*)buf;
+    while (n) {
+#ifdef _WIN32
+        HANDLE h = (HANDLE)_get_osfhandle(fd);
+        OVERLAPPED ov;
+        memset(&ov, 0, sizeof(ov));
+        ov.Offset = (DWORD)off;
+        ov.OffsetHigh = (DWORD)(off >> 32);
+        DWORD got = 0, ask = n > 0x40000000 ? 0x40000000 : (DWORD)n;
+        if (!ReadFile(h, p, ask, &got, &ov) || got == 0) {
+            fail("read error at %llu", (unsigned long long)off);
+        }
+        long long r = got;
+#else
+        ssize_t r = ::pread(fd, p, n, (off_t)off);
+        if (r <= 0) {
+            fail("read beyond end of file at %llu", (unsigned long long)off);
+        }
+#endif
+        p += r;
+        n -= r;
+        off += r;
+    }
+}
+static void pwriteAll(int fd, const void* buf, size_t n, u64 off) {
+    const u8* p = (const u8*)buf;
+    while (n) {
+#ifdef _WIN32
+        HANDLE h = (HANDLE)_get_osfhandle(fd);
+        OVERLAPPED ov;
+        memset(&ov, 0, sizeof(ov));
+        ov.Offset = (DWORD)off;
+        ov.OffsetHigh = (DWORD)(off >> 32);
+        DWORD put = 0, ask = n > 0x40000000 ? 0x40000000 : (DWORD)n;
+        if (!WriteFile(h, p, ask, &put, &ov) || put == 0) {
+            fail("write error");
+        }
+        long long r = put;
+#else
+        ssize_t r = ::pwrite(fd, p, n, (off_t)off);
+        if (r <= 0) {
+            fail("write error at %llu", (unsigned long long)off);
+        }
+#endif
+        p += r;
+        n -= r;
+        off += r;
+    }
+}
+
+u64 File::fileSize() {
+#ifdef _WIN32
+    struct _stati64 st;
+    if (_fstati64(fd, &st)) {
+        return 0;
+    }
+#else
+    struct stat st;
+    if (fstat(fd, &st)) {
+        return 0;
+    }
+#endif
+    return (u64)st.st_size;
+}
+
+void File::read(u64 a, void* buf, size_t n) {
+    u64 abs = base + a;
+    if (map && abs + n <= mapsz) {
+        memcpy(buf, map + abs, n);
+    } else {
+        preadAll(fd, buf, n, abs);
+    }
+}
+const u8* File::view(u64 a, size_t n, Bytes& tmp) {
+    if (a == UNDEF) {
+        fail("access to undefined address");
+    }
+    u64 abs = base + a;
+    if (map && abs + n <= mapsz) {
+        return map + abs;
+    }
+    tmp.resize(n);
+    if (n) {
+        preadAll(fd, &tmp[0], n, abs);
+    }
+    return tmp.data();
+}
+void File::write(u64 a, const void* buf, size_t n) {
+    if (!rw) {
+        fail("file is read-only");
+    }
+    if (n) {
+        pwriteAll(fd, buf, n, base + a);
+    }
+}
+u64 File::alloc(u64 n, u64 align) {
+    u64 a = (eof + align - 1) / align * align;
+    eof = a + n;
+    return a;
+}
+
+/* ---------------------------------------------------------------- superblock */
+bool isHDF5(const std::string& p) {
+    FILE* fp = fopen(p.c_str(), "rb");
+    if (!fp) {
+        return false;
+    }
+    u8 b[8];
+    bool ok = false;
+    for (u64 pos = 0; !ok; pos = pos ? pos * 2 : 512) {
+        if (fseek(fp, (long)pos, SEEK_SET) || fread(b, 1, 8, fp) != 8) {
+            break;
+        }
+        ok = !memcmp(b, SIG, 8);
+        if (pos > (1ull << 40)) {
+            break;
+        }
+    }
+    fclose(fp);
+    return ok;
+}
+
+File::~File() {
+    try {
+        close();
+    } catch (...) {}
+}
+
+static void mapFile(File* f) {
+#ifndef _WIN32
+    u64 sz = f->fileSize();
+    if (sz) {
+        void* m = mmap(nullptr, sz, PROT_READ, MAP_SHARED, f->fd, 0);
+        if (m != MAP_FAILED) {
+            f->map = (const u8*)m;
+            f->mapsz = sz;
+        }
+    }
+#endif
+}
+
+FileP File::open(const std::string& p, bool rw) {
+    FileP f(new File());
+    f->path = p;
+    f->rw = rw;
+#ifdef _WIN32
+    f->fd = ::_open(p.c_str(), (rw ? _O_RDWR : _O_RDONLY) | _O_BINARY);
+#else
+    f->fd = ::open(p.c_str(), rw ? O_RDWR : O_RDONLY);
+#endif
+    if (f->fd < 0) {
+        fail("cannot open file '%s'", p.c_str());
+    }
+    mapFile(f.get());
+    u64 fsz = f->fileSize();
+    u8 b[8];
+    u64 pos = 0;
+    for (;;) {
+        if (pos + 8 > fsz) {
+            fail("'%s' is not an HDF5 file", p.c_str());
+        }
+        preadAll(f->fd, b, 8, pos);
+        if (!memcmp(b, SIG, 8)) {
+            break;
+        }
+        pos = pos ? pos * 2 : 512;
+    }
+    f->sbpos = pos;
+    f->base = pos;
+    f->userblock = pos;
+    u8 hd[4];
+    preadAll(f->fd, hd, 4, pos + 8);
+    f->sbver = hd[0];
+    if (f->sbver <= 1) {
+        u8 h2[16];
+        preadAll(f->fd, h2, 16, pos + 8);
+        f->so = h2[5];
+        f->sl = h2[6];
+        size_t n = 24 + (f->sbver == 1 ? 4 : 0) + 4 * f->so + (2 * f->so + 24);
+        f->sbraw.resize(n);
+        preadAll(f->fd, &f->sbraw[0], n, pos);
+        Rd r(&f->sbraw[0], n, f->so, f->sl);
+        r.skip(16);
+        f->gleafK = r.u2();
+        f->gnodeK = r.u2();
+        f->sbflags = r.u4();
+        if (f->sbver == 1) {
+            f->chunkK = r.u2();
+            r.skip(2);
+        }
+        u64 b0 = r.addr();
+        (void)b0;
+        r.addr();   // free space info
+        f->eof = r.addr();
+        r.addr();   // driver info
+        r.addr();   // link name offset
+        f->root = r.addr();
+    } else if (f->sbver <= 3) {
+        u8 h2[4];
+        preadAll(f->fd, h2, 4, pos + 8);
+        f->so = h2[1];
+        f->sl = h2[2];
+        size_t n = 12 + 4 * f->so + 4;
+        f->sbraw.resize(n);
+        preadAll(f->fd, &f->sbraw[0], n, pos);
+        if (lookup3(&f->sbraw[0], n - 4) != getle(&f->sbraw[n - 4], 4)) {
+            fail("superblock checksum mismatch");
+        }
+        Rd r(&f->sbraw[0], n, f->so, f->sl);
+        r.skip(11);
+        f->sbflags = r.u1();
+        r.addr();
+        f->sbext = r.addr();
+        f->eof = r.addr();
+        f->root = r.addr();
+        if (f->sbext != UNDEF) {
+            NodeP x = f->node(f->sbext);
+            if (Msg* m = x->find(M_BTREEK)) {
+                Rd k(m->data.data(), m->data.size());
+                k.u1();
+                f->chunkK = k.u2();
+                f->gnodeK = k.u2();
+                f->gleafK = k.u2();
+            }
+        }
+    } else {
+        fail("unsupported superblock version %d", f->sbver);
+    }
+    if (f->so < 2 || f->so > 8 || f->sl < 2 || f->sl > 8) {
+        fail("unsupported offset/length size");
+    }
+    return f;
+}
+
+FileP File::create(const std::string& p, bool excl, u64 userblock) {
+    FileP f(new File());
+    f->path = p;
+    f->rw = true;
+#ifdef _WIN32
+    f->fd = ::_open(p.c_str(), _O_RDWR | _O_CREAT | _O_BINARY | (excl ? _O_EXCL : _O_TRUNC), 0644);
+#else
+    f->fd = ::open(p.c_str(), O_RDWR | O_CREAT | (excl ? O_EXCL : O_TRUNC), 0644);
+#endif
+    if (f->fd < 0) {
+        fail("cannot create file '%s'", p.c_str());
+    }
+    f->sbver = 2;
+    f->so = f->sl = 8;
+    f->base = f->sbpos = f->userblock = userblock;
+    f->eof = 48;                 // superblock v2 size
+    f->sbdirty = true;
+    NodeP r = f->newNode(160);
+    makeGroup(*r);
+    f->root = r->addr;
+    f->writeSuper();
+    return f;
+}
+
+void File::writeSuper() {
+    if (sbver <= 1) {
+        // patch end-of-file address; drop a stale cached root symbol table
+        size_t off = 24 + (sbver == 1 ? 4 : 0) + 2 * so;
+        putle(&sbraw[off], eof, so);
+        if (sbdirty) {
+            size_t ce = off + 2 * so + 2 * so;  // after driver info, name offset, header addr
+            Msg* m = node(root)->find(M_STAB);
+            if (!m) {
+                putle(&sbraw[ce], 0, 4);
+                memset(&sbraw[ce + 8], 0, 16);
+            }
+        }
+        write(0, sbraw.data(), sbraw.size());
+        return;
+    }
+    Wr w(so, sl);
+    w.raw(SIG, 8);
+    w.u1(sbver);
+    w.u1(so);
+    w.u1(sl);
+    w.u1(sbver == 3 ? 0 : sbflags & 0);
+    w.addr(0);
+    w.addr(sbext);
+    w.addr(eof);
+    w.addr(root);
+    w.cksum();
+    write(0, w.b.data(), w.size());
+}
+
+void File::flush() {
+    if (!rw) {
+        return;
+    }
+    for (auto it = dsets.begin(); it != dsets.end(); ++it) {
+        if (DatasetP d = it->second.lock()) {
+            d->flush();
+        }
+    }
+    gflush();
+    for (auto it = nodes.begin(); it != nodes.end(); ++it) {
+        if (it->second->dirty) {
+            saveNode(*it->second);
+        }
+    }
+    writeSuper();
+    if (fileSize() < base + eof) {
+#ifdef _WIN32
+        _chsize_s(fd, (long long)(base + eof));
+#else
+        if (ftruncate(fd, (off_t)(base + eof))) {
+            fail("cannot extend file");
+        }
+#endif
+    }
+}
+
+void File::close() {
+    if (fd < 0) {
+        return;
+    }
+    std::string err;
+    try {
+        flush();
+    } catch (std::exception& e) {
+        err = e.what();
+    }
+#ifndef _WIN32
+    if (map) {
+        munmap((void*)map, mapsz);
+    }
+    ::close(fd);
+#else
+    ::_close(fd);
+#endif
+    map = nullptr;
+    fd = -1;
+    nodes.clear();
+    gheap.clear();
+    if (!err.empty()) {
+        throw Error(err);
+    }
+}
+
+/* ---------------------------------------------------------------- object headers */
+Msg* Node::find(u16 type, int nth) {
+    for (size_t i = 0; i < msgs.size(); i++)
+        if (msgs[i].type == type && nth-- == 0) {
+            return &msgs[i];
+        }
+    return nullptr;
+}
+void Node::add(u16 type, const Bytes& d, u8 fl) {
+    Msg m;
+    m.type = type;
+    m.flags = fl;
+    m.data = d;
+    msgs.push_back(m);
+    dirty = true;
+}
+void Node::drop(u16 type) {
+    size_t j = 0;
+    for (size_t i = 0; i < msgs.size(); i++)
+        if (msgs[i].type != type) {
+            msgs[j++] = msgs[i];
+        }
+    if (j != msgs.size()) {
+        dirty = true;
+    }
+    msgs.resize(j);
+}
+NodeKind Node::kind() {
+    if (find(M_LAYOUT)) {
+        return N_DATASET;
+    }
+    if (find(M_STAB) || find(M_LINFO) || find(M_LINK)) {
+        return N_GROUP;
+    }
+    if (find(M_DTYPE)) {
+        return N_TYPE;
+    }
+    if (find(M_GINFO)) {
+        return N_GROUP;
+    }
+    return N_UNKNOWN;
+}
+
+static void parseMsgs(Node& n, const u8* p, size_t len, std::vector<std::pair<u64, u64> >& todo) {
+    Rd r(p, len, n.f->so, n.f->sl);
+    int hs = n.ver == 1 ? 8 : 4 + ((n.oflags & 4) ? 2 : 0);
+    while (r.left() >= (size_t)hs) {
+        Msg m;
+        size_t sz;
+        if (n.ver == 1) {
+            m.type = r.u2();
+            sz = r.u2();
+            m.flags = r.u1();
+            r.skip(3);
+        } else {
+            m.type = r.u1();
+            sz = r.u2();
+            m.flags = r.u1();
+            if (n.oflags & 4) {
+                m.corder = r.u2();
+            }
+        }
+        r.need(sz);
+        m.data.assign(r.p, r.p + sz);
+        r.skip(sz);
+        if (m.type == M_CONT) {
+            Rd c(m.data.data(), m.data.size(), n.f->so, n.f->sl);
+            u64 a = c.addr();
+            u64 l = c.len();
+            todo.push_back(std::make_pair(a, l));
+        } else if (m.type != M_NIL) {
+            n.msgs.push_back(m);
+        }
+    }
+}
+
+NodeP File::node(u64 addr) {
+    auto it = nodes.find(addr);
+    if (it != nodes.end()) {
+        return it->second;
+    }
+    if (addr == UNDEF || addr >= eof + (1ull << 40)) {
+        fail("invalid object address");
+    }
+    NodeP n(new Node(this, addr));
+    Bytes tmp;
+    const u8* h = view(addr, 16, tmp);
+    std::vector<std::pair<u64, u64> > todo;
+    if (!memcmp(h, "OHDR", 4)) {
+        n->ver = 2;
+        n->oflags = h[5];
+        size_t pre = 6;
+        Bytes t2;
+        const u8* q = view(addr, 6 + 16 + 4 + 8, t2);
+        if (n->oflags & 0x20) {
+            for (int i = 0; i < 4; i++) {
+                n->times[i] = (u32)getle(q + pre + 4 * i, 4);
+            }
+            pre += 16;
+        }
+        if (n->oflags & 0x10) {
+            pre += 4;
+        }
+        int csz = 1 << (n->oflags & 3);
+        u64 c0 = getle(q + pre, csz);
+        pre += csz;
+        Bytes t3;
+        const u8* all = view(addr, pre + c0 + 4, t3);
+        if (lookup3(all, pre + c0) != getle(all + pre + c0, 4)) {
+            fail("object header checksum mismatch at %llu", (unsigned long long)addr);
+        }
+        n->blocks.push_back(std::make_pair(addr + pre, c0));
+        parseMsgs(*n, all + pre, c0, todo);
+        for (size_t i = 0; i < todo.size(); i++) {
+            Bytes t4;
+            const u8* c = view(todo[i].first, todo[i].second, t4);
+            if (memcmp(c, "OCHK", 4)) {
+                fail("bad continuation block");
+            }
+            n->blocks.push_back(std::make_pair(todo[i].first + 4, todo[i].second - 8));
+            parseMsgs(*n, c + 4, todo[i].second - 8, todo);
+        }
+    } else if (h[0] == 1) {
+        n->ver = 1;
+        n->nref = (u32)getle(h + 4, 4);
+        u64 c0 = getle(h + 8, 4);
+        Bytes t3;
+        const u8* all = view(addr + 16, c0, t3);
+        n->blocks.push_back(std::make_pair(addr + 16, c0));
+        parseMsgs(*n, all, c0, todo);
+        for (size_t i = 0; i < todo.size(); i++) {
+            Bytes t4;
+            const u8* c = view(todo[i].first, todo[i].second, t4);
+            n->blocks.push_back(todo[i]);
+            parseMsgs(*n, c, todo[i].second, todo);
+        }
+    } else {
+        fail("unknown object header at %llu", (unsigned long long)addr);
+    }
+    nodes[addr] = n;
+    return n;
+}
+
+NodeP File::newNode(size_t reserve) {
+    if (!rw) {
+        fail("file is read-only");
+    }
+    size_t c0 = reserve < 40 ? 40 : reserve;
+    int code = c0 < 256 ? 0 : (c0 < 65536 ? 1 : 2);
+    size_t pre = 6 + (1 << code);
+    u64 a = alloc(pre + c0 + 4);
+    NodeP n(new Node(this, a));
+    n->ver = 2;
+    n->oflags = (u8)code;
+    n->blocks.push_back(std::make_pair(a + pre, (u64)c0));
+    n->dirty = true;
+    nodes[a] = n;
+    return n;
+}
+
+void File::saveNode(Node& n) {
+    int hs = n.ver == 1 ? 8 : 4 + ((n.oflags & 4) ? 2 : 0);
+    size_t contsz = hs + so + sl;
+    auto msz = [&](const Msg & m) -> size_t {
+        size_t d = m.data.size();
+        if (n.ver == 1) {
+            d = (d + 7) / 8 * 8;
+        }
+        return hs + d;
+    };
+    std::vector<Bytes> out;
+    size_t nmsg = 0, i = 0;
+    for (size_t b = 0; ; b++) {
+        if (b >= n.blocks.size()) {
+            size_t rest = 0;
+            for (size_t k = i; k < n.msgs.size(); k++) {
+                rest += msz(n.msgs[k]);
+            }
+            u64 extra = n.ver == 1 ? 0 : 8;
+            u64 sz = rest + 64 + rest / 4;
+            if (n.ver == 1) {
+                sz = (sz + 7) / 8 * 8;
+            }
+            u64 a = alloc(sz + extra);
+            n.blocks.push_back(std::make_pair(a + (n.ver == 1 ? 0 : 4), sz));
+        }
+        u64 cap = n.blocks[b].second;
+        Wr w(so, sl);
+        auto hdr = [&](u16 type, size_t sz, u8 fl, u16 co) {
+            if (n.ver == 1) {
+                w.u2(type);
+                w.u2(sz);
+                w.u1(fl);
+                w.zeros(3);
+            } else {
+                w.u1(type);
+                w.u2(sz);
+                w.u1(fl);
+                if (n.oflags & 4) {
+                    w.u2(co);
+                }
+            }
+        };
+        while (i < n.msgs.size()) {
+            size_t need = msz(n.msgs[i]);
+            size_t room = cap - w.size() - (i + 1 < n.msgs.size() ? contsz : 0);
+            if (need > room && !(i + 1 == n.msgs.size() && need <= cap - w.size())) {
+                break;
+            }
+            const Msg& m = n.msgs[i];
+            size_t d = need - hs;
+            hdr(m.type, d, m.flags, m.corder);
+            w.raw(m.data.data(), m.data.size());
+            w.zeros(d - m.data.size());
+            nmsg++;
+            i++;
+        }
+        bool more = i < n.msgs.size();
+        if (more) {
+            if (cap - w.size() < contsz) {
+                fail("object header chunk too small");
+            }
+            // continuation to next block (allocated lazily above on next pass)
+            if (b + 1 >= n.blocks.size()) {
+                size_t rest = 0;
+                for (size_t k = i; k < n.msgs.size(); k++) {
+                    rest += msz(n.msgs[k]);
+                }
+                u64 sz = rest + contsz + 64 + rest / 4;
+                if (n.ver == 1) {
+                    sz = (sz + 7) / 8 * 8;
+                }
+                u64 a = alloc(sz + (n.ver == 1 ? 0 : 8));
+                n.blocks.push_back(std::make_pair(a + (n.ver == 1 ? 0 : 4), sz));
+            }
+            u64 na = n.blocks[b + 1].first - (n.ver == 1 ? 0 : 4);
+            u64 nl = n.blocks[b + 1].second + (n.ver == 1 ? 0 : 8);
+            hdr(M_CONT, so + sl, 0, 0);
+            w.addr(na);
+            w.len(nl);
+            nmsg++;
+        }
+        size_t left = cap - w.size();
+        if (left >= (size_t)hs) {
+            hdr(M_NIL, left - hs, 0, 0);
+            w.zeros(left - hs);
+            nmsg++;
+        } else {
+            w.zeros(left);
+        }
+        out.push_back(w.b);
+        if (!more) {
+            n.blocks.resize(b + 1);
+            break;
+        }
+    }
+    // write blocks
+    for (size_t b = 0; b < out.size(); b++) {
+        if (n.ver == 1) {
+            if (b == 0) {
+                Wr h(so, sl);
+                h.u1(1);
+                h.u1(0);
+                h.u2(nmsg);
+                h.u4(n.nref);
+                h.u4(n.blocks[0].second);
+                h.zeros(4);
+                write(n.addr, h.b.data(), h.size());
+            }
+            write(n.blocks[b].first, out[b].data(), out[b].size());
+        } else if (b == 0) {
+            Wr h(so, sl);
+            h.sig("OHDR");
+            h.u1(2);
+            h.u1(n.oflags);
+            if (n.oflags & 0x20)
+                for (int t = 0; t < 4; t++) {
+                    h.u4(n.times[t]);
+                }
+            if (n.oflags & 0x10) {
+                Bytes tmp;
+                const u8* q = view(n.addr + h.size(), 4, tmp);
+                h.raw(q, 4);
+            }
+            h.u(n.blocks[0].second, 1 << (n.oflags & 3));
+            h.raw(out[0].data(), out[0].size());
+            h.cksum();
+            write(n.addr, h.b.data(), h.size());
+        } else {
+            Wr h(so, sl);
+            h.sig("OCHK");
+            h.raw(out[b].data(), out[b].size());
+            h.cksum();
+            write(n.blocks[b].first - 4, h.b.data(), h.size());
+        }
+    }
+    n.dirty = false;
+}
+
+/* ---------------------------------------------------------------- global heap */
+static void gfinish(File& f);
+
+struct GCol {
+    Bytes raw;
+    std::map<u32, std::pair<size_t, size_t> > obj;
+};
+
+Bytes File::gget(u64 col, u32 idx) {
+    std::lock_guard<std::mutex> lk(gmtx);
+    if (col == gcol && !gbuf.empty()) {     // collection still being written
+        Rd r(gbuf.data(), gused, so, sl);
+        r.skip(8 + sl);
+        while (r.left() >= (size_t)(8 + sl)) {
+            u32 i = r.u2();
+            r.skip(6);
+            u64 n = r.len();
+            if (i == idx) {
+                return Bytes(r.p, r.p + n);
+            }
+            r.skip((n + 7) / 8 * 8);
+        }
+        fail("global heap object not found");
+    }
+    std::shared_ptr<GCol>& g = gheap[col];
+    if (!g) {
+        g.reset(new GCol());
+        Bytes tmp;
+        const u8* h = view(col, 8 + sl, tmp);
+        if (memcmp(h, "GCOL", 4)) {
+            fail("bad global heap collection");
+        }
+        u64 sz = getle(h + 8, sl);
+        g->raw.resize(sz);
+        read(col, &g->raw[0], sz);
+        Rd r(g->raw.data(), sz, so, sl);
+        r.skip(8 + sl);
+        while (r.left() >= (size_t)(8 + sl)) {
+            u32 i = r.u2();
+            r.skip(6);
+            u64 n = r.len();
+            if (i == 0) {
+                break;
+            }
+            if (n > r.left()) {
+                fail("corrupt global heap");
+            }
+            g->obj[i] = std::make_pair(r.pos(), (size_t)n);
+            r.skip(std::min<u64>(r.left(), (n + 7) / 8 * 8));
+        }
+    }
+    auto it = g->obj.find(idx);
+    if (it == g->obj.end()) {
+        fail("global heap object %u not found", idx);
+    }
+    return Bytes(g->raw.begin() + it->second.first, g->raw.begin() + it->second.first + it->second.second);
+}
+
+void File::gput(const u8* data, size_t n, u64& col, u32& idx) {
+    std::lock_guard<std::mutex> lk(gmtx);
+    size_t need = 8 + sl + (n + 7) / 8 * 8;
+    if (gcol == UNDEF || gused + need > gbuf.size() || gnext == 0xffff) {
+        if (gcol != UNDEF) {
+            gfinish(*this);
+        }
+        size_t sz = std::max<size_t>(4096, need + 8 + sl + 8 + sl);
+        sz = (sz + 4095) / 4096 * 4096;
+        gcol = alloc(sz);
+        gbuf.assign(sz, 0);
+        memcpy(&gbuf[0], "GCOL", 4);
+        gbuf[4] = 1;
+        putle(&gbuf[8], sz, sl);
+        gused = 8 + sl;
+        gnext = 1;
+    }
+    u8* p = &gbuf[gused];
+    putle(p, gnext, 2);
+    putle(p + 2, 1, 2);
+    putle(p + 8, n, sl);
+    if (n) {
+        memcpy(p + 8 + sl, data, n);
+    }
+    gused += need;
+    col = gcol;
+    idx = gnext++;
+}
+
+void File::gflush() {
+    std::lock_guard<std::mutex> lk(gmtx);
+    gfinish(*this);
+}
+
+static void gfinish(File& f) {
+    if (f.gcol == UNDEF) {
+        return;
+    }
+    size_t left = f.gbuf.size() - f.gused;
+    if (left >= (size_t)(8 + f.sl)) {
+        u8* p = &f.gbuf[f.gused];
+        memset(p, 0, 8);
+        putle(p + 8, left, f.sl);
+    }
+    f.write(f.gcol, f.gbuf.data(), f.gbuf.size());
+    f.gheap.erase(f.gcol);
+    f.gcol = UNDEF;
+    f.gbuf.clear();
+    f.gused = 0;
+}
+
+} // namespace nh5

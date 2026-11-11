@@ -1,0 +1,541 @@
+/*
+ * NeoH5 - an independent, compact implementation of the HDF5 file format
+ * Copyright (C) 2026 Qianqian Fang <q.fang at neu.edu>
+ * License: BSD-3-Clause OR GPL-3.0-or-later
+ *
+ * nh5.hpp: the internal data model. Nothing here crosses the C ABI.
+ *
+ * The model is deliberately small:
+ *   Type    - an element type (number, string, record, list, ...)
+ *   Shape   - an n-d extent plus a selection over it
+ *   Node    - an object header in the file (group, dataset, named type)
+ *   Store   - how a dataset's bytes are laid out (inline, flat, tiled)
+ *   File    - byte I/O, allocation, superblock and global-heap bookkeeping
+ */
+#ifndef NEOH5_CORE_HPP
+#define NEOH5_CORE_HPP
+
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
+#include <map>
+#include <unordered_map>
+#include <memory>
+#include <stdexcept>
+#include <functional>
+#include <mutex>
+
+namespace nh5 {
+
+struct GCol;
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int64_t i64;
+typedef std::vector<u8> Bytes;
+
+const u64 UNDEF = ~0ull;      // undefined address / unlimited extent
+
+struct Error : std::runtime_error {
+    explicit Error(const std::string& m) : std::runtime_error(m) {}
+};
+[[noreturn]] void fail(const char* fmt, ...);
+
+/* ---------------------------------------------------------------- bytes */
+u32 lookup3(const void* data, size_t len, u32 init = 0);   // Jenkins hashlittle
+u32 fletcher32(const u8* data, size_t len);
+
+inline u64 getle(const u8* p, int n) {
+    u64 v = 0;
+    for (int i = n - 1; i >= 0; i--) {
+        v = (v << 8) | p[i];
+    }
+    return v;
+}
+inline void putle(u8* p, u64 v, int n) {
+    for (int i = 0; i < n; i++, v >>= 8) {
+        p[i] = (u8)v;
+    }
+}
+inline int bytesfor(u64 v) {    // minimal bytes to hold v (>=1)
+    int n = 1;
+    while (n < 8 && (v >> (8 * n))) {
+        n++;
+    }
+    return n;
+}
+inline int log2floor(u64 v) {
+    int n = -1;
+    while (v) {
+        v >>= 1;
+        n++;
+    }
+    return n;
+}
+
+/* bounds-checked little-endian reader over a byte range */
+struct Rd {
+    const u8* p, *b, *e;
+    int so, sl;                  // size of offsets / lengths
+    Rd(const u8* d, size_t n, int so_ = 8, int sl_ = 8) : p(d), b(d), e(d + n), so(so_), sl(sl_) {}
+    void need(size_t n) const {
+        if ((size_t)(e - p) < n) {
+            fail("truncated metadata");
+        }
+    }
+    u64 u(int n) {
+        need(n);
+        u64 v = getle(p, n);
+        p += n;
+        return v;
+    }
+    u8 u1() {
+        return (u8)u(1);
+    }
+    u16 u2() {
+        return (u16)u(2);
+    }
+    u32 u4() {
+        return (u32)u(4);
+    }
+    u64 u8_() {
+        return u(8);
+    }
+    u64 addr() {
+        u64 v = u(so);
+        return (so < 8 && v == (UNDEF >> (64 - 8 * so))) ? UNDEF : v;
+    }
+    u64 len() {
+        u64 v = u(sl);
+        return (sl < 8 && v == (UNDEF >> (64 - 8 * sl))) ? UNDEF : v;
+    }
+    void skip(size_t n) {
+        need(n);
+        p += n;
+    }
+    void sig(const char* s) {
+        need(4);
+        if (memcmp(p, s, 4)) {
+            fail("bad signature, expected %s", s);
+        }
+        p += 4;
+    }
+    std::string cstr() {       // NUL-terminated
+        const u8* q = p;
+        while (q < e && *q) {
+            q++;
+        }
+        if (q >= e) {
+            fail("unterminated string");
+        }
+        std::string s((const char*)p, q - p);
+        p = q + 1;
+        return s;
+    }
+    std::string str(size_t n) {
+        need(n);
+        std::string s((const char*)p, n);
+        p += n;
+        return s;
+    }
+    size_t pos() const {
+        return p - b;
+    }
+    size_t left() const {
+        return e - p;
+    }
+    void align(size_t a) {
+        size_t o = pos() % a;
+        if (o) {
+            skip(a - o);
+        }
+    }
+};
+
+/* little-endian writer */
+struct Wr {
+    Bytes b;
+    int so, sl;
+    explicit Wr(int so_ = 8, int sl_ = 8) : so(so_), sl(sl_) {}
+    void u(u64 v, int n) {
+        size_t o = b.size();
+        b.resize(o + n);
+        putle(&b[o], v, n);
+    }
+    void u1(u64 v) {
+        u(v, 1);
+    }
+    void u2(u64 v) {
+        u(v, 2);
+    }
+    void u4(u64 v) {
+        u(v, 4);
+    }
+    void u8_(u64 v) {
+        u(v, 8);
+    }
+    void addr(u64 v) {
+        u(v, so);
+    }
+    void len(u64 v) {
+        u(v, sl);
+    }
+    void raw(const void* p, size_t n) {
+        b.insert(b.end(), (const u8*)p, (const u8*)p + n);
+    }
+    void raw(const std::string& s) {
+        raw(s.data(), s.size());
+    }
+    void zeros(size_t n) {
+        b.resize(b.size() + n, 0);
+    }
+    void pad(size_t a) {
+        while (b.size() % a) {
+            b.push_back(0);
+        }
+    }
+    void sig(const char* s) {
+        raw(s, 4);
+    }
+    size_t size() const {
+        return b.size();
+    }
+    void cksum() {
+        u4(lookup3(b.data(), b.size()));
+    }
+};
+
+/* ---------------------------------------------------------------- types */
+enum TClass { T_INT = 0, T_FLOAT = 1, T_TIME = 2, T_STRING = 3, T_BITS = 4, T_OPAQUE = 5,
+              T_COMPOUND = 6, T_REF = 7, T_ENUM = 8, T_VLEN = 9, T_ARRAY = 10
+            };
+
+struct Type;
+typedef std::shared_ptr<Type> TypeP;
+
+struct Field {
+    std::string name;
+    size_t off;
+    TypeP type;
+};
+
+/* One element type. Sizes are always the in-memory sizes; vlen elements are
+ * pointers in memory (char* for strings, {size_t,void*} for sequences) and
+ * 16-byte heap ids in the file - see fileSize()/fileLayout(). */
+struct Type {
+    TClass cls = T_INT;
+    size_t size = 1;
+    bool be = false;            // big-endian
+    bool sign = true;           // int: signed
+    u16 bitoff = 0, prec = 8;   // int/float/bitfield
+    u8 epos = 0, esize = 0, mpos = 0, msize = 0, signpos = 0, norm = 2, pad = 0;
+    u32 ebias = 0;
+    u8 strpad = 0;              // string: 0 nullterm, 1 nullpad, 2 spacepad
+    u8 cset = 0;                // 0 ascii, 1 utf8
+    bool vstr = false;          // T_STRING of variable length (stored as T_VLEN kind 1 in file)
+    u8 rtype = 0;               // ref: 0 object, 1 region
+    std::string tag;            // opaque tag
+    std::vector<Field> fields;  // compound members / enum names (off unused)
+    std::vector<Bytes> evals;   // enum values (base size each)
+    TypeP base;                 // enum/vlen/array base
+    std::vector<u64> adims;     // array dims
+    bool locked = false;        // predefined: immutable
+    u64 named = UNDEF;          // address of committed (named) type object, if any
+    void* nfile = nullptr;      // File* owning the committed type
+
+    bool isvlen() const {
+        return cls == T_VLEN || (cls == T_STRING && vstr);
+    }
+    bool hasvlen() const;       // contains vlen anywhere
+    size_t fileSize() const;    // element size in the file encoding
+    std::string desc() const;   // debug description
+};
+
+TypeP mkint(int bytes, bool sign, bool be = false);
+TypeP mkfloat(int bytes, bool be = false);
+TypeP mkstr(size_t n, bool vlen, u8 pad = 0, u8 cset = 0);
+TypeP clone(const TypeP& t);
+bool same(const Type& a, const Type& b);            // structural equality
+TypeP fileLayout(const TypeP& t);                   // memory -> file layout (vlen 16B)
+TypeP memLayout(const TypeP& t);                    // file -> memory layout
+TypeP nativeOf(const TypeP& t);                     // native-endian equivalent
+
+struct File;
+TypeP decodeType(Rd& r, File* f);
+void encodeType(Wr& w, const Type& t);              // t must be file layout
+TypeP decodeTypeMsg(const Bytes& raw, u8 msgflags, File* f);
+
+/* element conversion between two types; fsrc/fdst tell which side is in the
+ * file encoding (vlen as heap ids). n elements, strides = type sizes. */
+struct Conv {
+    File* f = nullptr;
+    bool srcfile = false, dstfile = false;
+    void run(const Type& st, const u8* s, const Type& dt, u8* d, size_t n);
+};
+bool convertible(const Type& a, const Type& b);
+void reclaim(const Type& t, u8* buf, size_t n);     // free vlen memory
+
+/* ---------------------------------------------------------------- shapes */
+enum { SEL_NONE = 0, SEL_ALL = 1, SEL_HYPER = 2, SEL_POINTS = 3 };
+enum { OP_SET = 0, OP_OR = 1, OP_AND = 2, OP_XOR = 3, OP_NOTB = 4, OP_NOTA = 5,
+       OP_APPEND = 6, OP_PREPEND = 7
+     };
+
+struct Slab {
+    int op;
+    std::vector<u64> start, stride, count, block;
+};
+
+struct Shape {
+    int cls = 2;                 // 0 null, 1 scalar, 2 simple
+    std::vector<u64> dims, maxdims;
+    int sel = SEL_ALL;
+    std::vector<Slab> slabs;
+    std::vector<u64> pts;        // npts*rank
+    std::vector<i64> offset;     // H5Soffset_simple
+    int rank() const {
+        return (int)dims.size();
+    }
+    u64 npoints() const;         // extent size
+    u64 nselected() const;
+    void selectAll() {
+        sel = SEL_ALL;
+        slabs.clear();
+        pts.clear();
+    }
+    void selectNone() {
+        sel = SEL_NONE;
+        slabs.clear();
+        pts.clear();
+    }
+    /* iterate selected elements as row runs, in HDF5 selection order:
+     * cb(coord[rank], len) where the run extends along the last dim */
+    void rows(const std::function<void(const u64*, u64)>& cb) const;
+    /* single box (start,count) if the selection is one dense box */
+    bool box(std::vector<u64>& start, std::vector<u64>& count) const;
+    bool bounds(std::vector<u64>& lo, std::vector<u64>& hi) const;
+};
+Bytes encodeShape(const Shape& s, int sl = 8);
+Shape decodeShape(const Bytes& raw, int sl = 8);
+
+/* ---------------------------------------------------------------- nodes */
+enum { M_NIL = 0, M_SPACE = 1, M_LINFO = 2, M_DTYPE = 3, M_FILLOLD = 4, M_FILL = 5,
+       M_LINK = 6, M_EFL = 7, M_LAYOUT = 8, M_BOGUS = 9, M_GINFO = 10, M_FILTER = 11,
+       M_ATTR = 12, M_COMMENT = 13, M_MTIMEOLD = 14, M_SHMTAB = 15, M_CONT = 16,
+       M_STAB = 17, M_MTIME = 18, M_BTREEK = 19, M_DRVINFO = 20, M_AINFO = 21,
+       M_REFCNT = 22, M_FSINFO = 23
+     };
+
+struct Msg {
+    u16 type;
+    u8 flags;
+    u16 corder = 0;
+    Bytes data;
+};
+
+enum NodeKind { N_UNKNOWN = 0, N_GROUP = 1, N_DATASET = 2, N_TYPE = 3 };
+
+
+struct Attr {
+    std::string name;
+    TypeP type;                 // file layout
+    Shape shape;
+    Bytes data;                 // file encoding
+    u8 cset = 0;
+    i64 corder = -1;
+};
+
+struct Link {
+    std::string name;
+    int kind = 0;               // 0 hard, 1 soft, 64 external
+    u64 addr = UNDEF;
+    std::string target, extfile;   // soft target / external (file, path)
+    i64 corder = -1;
+    u8 cset = 0;
+};
+
+struct Node {
+    File* f;
+    u64 addr;
+    int ver = 2;
+    u8 oflags = 0x02;            // v2 header flags
+    u32 nref = 1;
+    u32 times[4] = {0, 0, 0, 0};
+    std::vector<Msg> msgs;
+    std::vector<std::pair<u64, u64> > blocks;   // (addr, size) of each header chunk
+    bool dirty = false;
+    bool lcached = false;                       // link listing cache
+    std::vector<Link> lcache;
+    explicit Node(File* f_, u64 a) : f(f_), addr(a) {}
+    Msg* find(u16 type, int nth = 0);
+    void add(u16 type, const Bytes& d, u8 fl = 0);
+    void drop(u16 type);
+    NodeKind kind();
+};
+typedef std::shared_ptr<Node> NodeP;
+
+/* generic on-disk structures shared by groups and chunk indices */
+void bt2Iterate(File* f, u64 hdr, const std::function<void(const u8*, size_t)>& cb);
+Bytes fheapGet(File* f, u64 hdr, const u8* id, size_t idlen);
+size_t fheapIdLen(File* f, u64 hdr);
+Bytes encodeLink(const Link& l);
+Link decodeLink(const Bytes& raw, File* f);
+
+/* group access */
+std::vector<Link> listLinks(Node& g);                     // name order
+bool findLink(Node& g, const std::string& name, Link& out);
+void addLink(Node& g, const Link& l);
+bool delLink(Node& g, const std::string& name);
+void makeGroup(Node& n);                                  // init a new-style group
+
+/* attributes */
+std::vector<Attr> listAttrs(Node& o);
+bool findAttr(Node& o, const std::string& name, Attr& out);
+void putAttr(Node& o, const Attr& a);                     // add or replace
+bool delAttr(Node& o, const std::string& name);
+Attr decodeAttr(const Bytes& raw, File* f);
+Bytes encodeAttr(const Attr& a);
+
+/* ---------------------------------------------------------------- storage */
+struct Filter {
+    u16 id;
+    u16 flags;                  // bit0 optional
+    std::string name;
+    std::vector<u32> cd;
+};
+
+struct Chunk {
+    u64 addr = UNDEF, size = 0;
+    u32 mask = 0;
+};
+
+struct Store {
+    int cls = 1;                // 0 compact, 1 contiguous, 2 chunked, 3 virtual
+    int ver = 3;
+    u64 addr = UNDEF, size = 0;
+    Bytes inl;                  // compact data
+    std::vector<u64> cdims;     // chunk dims (rank)
+    u32 esize = 0;
+    int idx = 0;                // 0 btree-v1, 1 single, 2 implicit, 3 farray, 4 earray, 5 btree-v2
+    u8 lflags = 0;              // v4 layout flags
+    u64 sfsize = 0;
+    u32 smask = 0;              // single chunk filtered size/mask
+    u8 iparam[6] = {0, 0, 0, 0, 0, 0};
+    u32 bt2node = 0;
+};
+
+struct Dataset {
+    NodeP node;
+    TypeP ftype;                // file layout
+    Shape space;
+    Store st;
+    std::vector<Filter> filters;
+    Bytes fill;                 // file encoding, empty = zeros
+    int alloct = 2, fillt = 2;  // allocation / fill write time
+    bool fillset = false;
+    std::string extfile;        // unsupported marker
+    /* chunk table keyed by scaled coords */
+    bool loaded = false, idirty = false;
+    std::map<std::vector<u64>, Chunk> chunks;
+    std::mutex mtx;
+    explicit Dataset(const NodeP& n);
+    void load();                // parse messages
+    void loadChunks();
+    void read(const Type& mt, const Shape& fsel, const Shape& msel, void* buf);
+    void write(const Type& mt, const Shape& fsel, const Shape& msel, const void* buf);
+    void extend(const std::vector<u64>& nd);
+    void flush();               // write back chunk index / messages
+    u64 storageSize();
+    u64 chunkBytes() const;
+};
+typedef std::shared_ptr<Dataset> DatasetP;
+
+struct DCreate {               // dataset creation options
+    int layout = -1;            // -1 auto, 0 compact, 1 contiguous, 2 chunked
+    std::vector<u64> chunk;
+    std::vector<Filter> filters;
+    Bytes fill;                 // memory-type fill (converted on create)
+    TypeP filltype;
+    int alloct = 0, fillt = 2;
+    bool track_times = false;
+};
+DatasetP createDataset(File* f, const TypeP& mtype, const Shape& sp, const DCreate& opt, NodeP& out);
+
+/* filters */
+typedef size_t (*FilterFn)(unsigned flags, size_t ncd, const unsigned* cd, size_t nbytes, size_t* bufsize, void** buf);
+struct FilterDef {
+    u16 id;
+    std::string name;
+    FilterFn fn;
+};
+void registerFilter(u16 id, const char* name, FilterFn fn);
+bool filterAvail(u16 id);
+void unfilter(const std::vector<Filter>& fl, u32 mask, Bytes& buf, size_t expect);
+void applyFilters(const std::vector<Filter>& fl, Bytes& buf, u32& mask, size_t esize);
+extern int g_nthreads;          // worker threads for chunk I/O (0 = auto)
+
+/* ---------------------------------------------------------------- file */
+struct File {
+    int fd = -1;
+    bool rw = false;
+    std::string path;
+    const u8* map = nullptr;
+    size_t mapsz = 0;
+    u64 base = 0;               // absolute address of superblock base
+    u64 sbpos = 0;              // absolute superblock position
+    int sbver = 2, so = 8, sl = 8;
+    u64 eof = 0;                // relative end of allocated space
+    u64 root = UNDEF;
+    u64 sbext = UNDEF;
+    int gleafK = 4, gnodeK = 16, chunkK = 32;
+    u32 sbflags = 0;
+    Bytes sbraw;                // raw v0/v1 superblock for rewrite
+    bool sbdirty = false;
+    u64 userblock = 0;
+
+    std::map<u64, NodeP> nodes;              // open/parsed object headers
+    std::map<u64, std::weak_ptr<Dataset> > dsets;
+    std::map<u64, std::shared_ptr<struct GCol> > gheap;   // cached global heap collections
+    std::mutex gmtx;
+    /* global heap writer */
+    u64 gcol = UNDEF;
+    Bytes gbuf;
+    u16 gnext = 1;
+    size_t gused = 0;
+
+    ~File();
+    static std::shared_ptr<File> open(const std::string& p, bool rw);
+    static std::shared_ptr<File> create(const std::string& p, bool excl, u64 userblock = 0);
+    void read(u64 a, void* buf, size_t n);
+    const u8* view(u64 a, size_t n, Bytes& tmp);
+    void write(u64 a, const void* buf, size_t n);
+    u64 alloc(u64 n, u64 align = 8);
+    Rd rd(const u8* p, size_t n) {
+        return Rd(p, n, so, sl);
+    }
+    Wr wr() {
+        return Wr(so, sl);
+    }
+    NodeP node(u64 addr);                    // parse (cached)
+    NodeP newNode(size_t reserve);           // allocate a fresh v2 header
+    void saveNode(Node& n);                  // serialize header
+    void flush();
+    void close();
+    /* global heap */
+    Bytes gget(u64 col, u32 idx);
+    void gput(const u8* data, size_t n, u64& col, u32& idx);
+    void gflush();
+    void writeSuper();
+    u64 fileSize();
+};
+typedef std::shared_ptr<File> FileP;
+
+bool isHDF5(const std::string& p);
+
+/* path walk: resolve a '/'-separated path from a node */
+NodeP walk(File* f, NodeP from, const std::string& path, bool follow = true, Link* last = nullptr);
+
+} // namespace nh5
+#endif

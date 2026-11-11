@@ -1,0 +1,33 @@
+{
+  "project_license": "BSD-3-Clause OR GPL-3.0-or-later",
+  "project_copyright_holders": [
+    "Qianqian Fang"
+  ],
+  "third_party": [
+    {
+      "name": "miniz",
+      "paths": [
+        "src/zmat/miniz.c",
+        "src/zmat/miniz.h"
+      ],
+      "license": "MIT AND Unlicense AND LicenseRef-public-domain",
+      "version": "3.1.0",
+      "source_url": "https://github.com/richgel999/miniz",
+      "why_not_rewrite": "a complete deflate/inflate implementation used by zmat",
+      "license_file": "src/zmat/miniz.h (the unlicense statement at its end)",
+      "note": "The MIT notices are in miniz.c (and in upstream's LICENSE file); the Unlicense statement is at the end of miniz.h; the PNG writer in miniz.c is Alex Evans's public-domain code."
+    },
+    {
+      "name": "HDF5 public API declarations",
+      "paths": [
+        "include/neoh5_hdf5.h"
+      ],
+      "license": "BSD-3-Clause",
+      "version": "1.10",
+      "source_url": "https://github.com/HDFGroup/hdf5",
+      "why_not_rewrite": "names, constants and prototypes have to match for source compatibility",
+      "license_file": "LICENSE-HDF5.txt",
+      "note": "Only the API declarations and constants follow HDF5; the implementation is NeoH5's own."
+    }
+  ]
+}
