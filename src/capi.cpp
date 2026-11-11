@@ -111,8 +111,9 @@ void setError(const char* where, const std::exception& e) {
 /* ---------------------------------------------------------------- predefined types */
 static TypeP predef(nh5_t id) {
     static std::vector<TypeP> t;
-    if (t.empty()) {
-        t.resize(12);
+    static std::once_flag once;
+    std::call_once(once, [] {
+        t.resize(64);
         t[1] = mkint(1, true);
         t[2] = mkint(1, false);
         t[3] = mkint(2, true);
@@ -124,10 +125,49 @@ static TypeP predef(nh5_t id) {
         t[9] = mkfloat(4);
         t[10] = mkfloat(8);
         t[11] = mkstr(0, true, 0, 1);
-        for (size_t i = 1; i < t.size(); i++) {
-            t[i]->locked = true;
+        for (int k = 0; k < 4; k++) {            // bitfields 8..64
+            t[13 + k] = mkint(1 << k, false);
+            t[13 + k]->cls = T_BITS;
         }
-    }
+        t[17] = TypeP(new Type());
+        t[17]->cls = T_OPAQUE;
+        t[17]->size = 1;
+        t[18] = mkint(8, false);
+        t[19] = mkint(8, false);
+        t[20] = mkint(8, true);
+        t[21] = mkint(4, true);
+        t[22] = mkint(1, false);
+        for (int k = 0; k < 4; k++) {            // STD_I*/U* LE/BE
+            int sz = 1 << k;
+            t[30 + 2 * k] = mkint(sz, true, false);
+            t[31 + 2 * k] = mkint(sz, true, true);
+            t[38 + 2 * k] = mkint(sz, false, false);
+            t[39 + 2 * k] = mkint(sz, false, true);
+            t[46 + 2 * k] = mkint(sz, false, false);
+            t[46 + 2 * k]->cls = T_BITS;
+            t[47 + 2 * k] = mkint(sz, false, true);
+            t[47 + 2 * k]->cls = T_BITS;
+        }
+        t[54] = mkfloat(4, false);
+        t[55] = mkfloat(4, true);
+        t[56] = mkfloat(8, false);
+        t[57] = mkfloat(8, true);
+        t[58] = mkstr(1, false, 0, 0);
+        t[59] = mkstr(1, false, 2, 0);
+        t[60] = TypeP(new Type());
+        t[60]->cls = T_REF;
+        t[60]->size = 8;
+        t[61] = TypeP(new Type());
+        t[61]->cls = T_REF;
+        t[61]->size = 12;
+        t[61]->rtype = 1;
+        t[62] = mkfloat(2, false);
+        t[63] = mkfloat(2, true);
+        for (size_t i = 1; i < t.size(); i++)
+            if (t[i]) {
+                t[i]->locked = true;
+            }
+    });
     if ((id >> 40) != NH5_TYPE) {
         return TypeP();
     }

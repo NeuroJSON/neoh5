@@ -366,6 +366,7 @@ struct Node {
     std::vector<Msg> msgs;
     std::vector<std::pair<u64, u64> > blocks;   // (addr, size) of each header chunk
     bool dirty = false;
+    bool fresh = false;                         // created but not linked yet
     bool lcached = false;                       // link listing cache
     std::vector<Link> lcache;
     explicit Node(File* f_, u64 a) : f(f_), addr(a) {}
@@ -373,6 +374,8 @@ struct Node {
     void add(u16 type, const Bytes& d, u8 fl = 0);
     void drop(u16 type);
     NodeKind kind();
+    u32 refs();                                 // link count
+    void setRefs(u32 n);
 };
 typedef std::shared_ptr<Node> NodeP;
 

@@ -536,12 +536,27 @@ void addLink(Node& g, const Link& l0) {
     }
     g.add(M_LINK, encodeLink(l));
     g.lcached = false;
+    if (l.kind == 0) {          // one more hard link to an existing object
+        NodeP t = g.f->node(l.addr);
+        if (t->fresh) {
+            t->fresh = false;
+        } else {
+            t->setRefs(t->refs() + 1);
+        }
+    }
 }
 
 bool delLink(Node& g, const std::string& name) {
     Link dummy;
     if (!findLink(g, name, dummy)) {
         return false;
+    }
+    if (dummy.kind == 0) {
+        NodeP t = g.f->node(dummy.addr);
+        u32 r = t->refs();
+        if (r > 1) {
+            t->setRefs(r - 1);
+        }
     }
     bool track;
     i64 maxco;

@@ -496,6 +496,27 @@ void Node::drop(u16 type) {
     }
     msgs.resize(j);
 }
+u32 Node::refs() {
+    if (ver == 1) {
+        return nref;
+    }
+    Msg* m = find(M_REFCNT);
+    return (m && m->data.size() >= 5) ? (u32)getle(&m->data[1], 4) : 1;
+}
+void Node::setRefs(u32 n) {
+    if (ver == 1) {
+        nref = n;
+    } else {
+        drop(M_REFCNT);
+        if (n != 1) {
+            Bytes b(5, 0);
+            putle(&b[1], n, 4);
+            add(M_REFCNT, b);
+        }
+    }
+    dirty = true;
+}
+
 NodeKind Node::kind() {
     if (find(M_LAYOUT)) {
         return N_DATASET;
@@ -625,6 +646,7 @@ NodeP File::newNode(size_t reserve) {
     n->oflags = (u8)code;
     n->blocks.push_back(std::make_pair(a + pre, (u64)c0));
     n->dirty = true;
+    n->fresh = true;
     nodes[a] = n;
     return n;
 }
