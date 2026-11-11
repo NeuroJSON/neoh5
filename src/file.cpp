@@ -314,7 +314,7 @@ FileP File::open(const std::string& p, bool rw) {
         u64 b0 = r.addr();
         (void)b0;
         r.addr();   // free space info
-        f->eof = r.addr();
+        f->eof = r.addr() - f->base;   // stored end-of-file is absolute
         r.addr();   // driver info
         r.addr();   // link name offset
         f->root = r.addr();
@@ -334,7 +334,7 @@ FileP File::open(const std::string& p, bool rw) {
         f->sbflags = r.u1();
         r.addr();
         f->sbext = r.addr();
-        f->eof = r.addr();
+        f->eof = r.addr() - f->base;
         f->root = r.addr();
         if (f->sbext != UNDEF) {
             NodeP x = f->node(f->sbext);
@@ -352,6 +352,7 @@ FileP File::open(const std::string& p, bool rw) {
     if (f->so < 2 || f->so > 8 || f->sl < 2 || f->sl > 8) {
         fail("unsupported offset/length size");
     }
+    f->eofSaved = f->eof;
     return f;
 }
 
@@ -380,10 +381,14 @@ FileP File::create(const std::string& p, bool excl, u64 userblock) {
 }
 
 void File::writeSuper() {
+    if (eof == eofSaved && !sbdirty) {
+        return;      // nothing changed: never touch the superblock
+    }
+    eofSaved = eof;
     if (sbver <= 1) {
         // patch end-of-file address; drop a stale cached root symbol table
         size_t off = 24 + (sbver == 1 ? 4 : 0) + 2 * so;
-        putle(&sbraw[off], eof, so);
+        putle(&sbraw[off], eof + base, so);
         if (sbdirty) {
             size_t ce = off + 2 * so + 2 * so;  // after driver info, name offset, header addr
             Msg* m = node(root)->find(M_STAB);
@@ -393,6 +398,7 @@ void File::writeSuper() {
             }
         }
         write(0, sbraw.data(), sbraw.size());
+        sbdirty = false;
         return;
     }
     Wr w(so, sl);
@@ -401,12 +407,13 @@ void File::writeSuper() {
     w.u1(so);
     w.u1(sl);
     w.u1(sbver == 3 ? 0 : sbflags & 0);
-    w.addr(0);
+    w.addr(base);
     w.addr(sbext);
-    w.addr(eof);
+    w.addr(eof + base);
     w.addr(root);
     w.cksum();
     write(0, w.b.data(), w.size());
+    sbdirty = false;
 }
 
 void File::flush() {
@@ -414,9 +421,7 @@ void File::flush() {
         return;
     }
     for (auto it = dsets.begin(); it != dsets.end(); ++it) {
-        if (DatasetP d = it->second.lock()) {
-            d->flush();
-        }
+        it->second->flush();
     }
     gflush();
     for (auto it = nodes.begin(); it != nodes.end(); ++it) {
@@ -456,6 +461,7 @@ void File::close() {
 #endif
     map = nullptr;
     fd = -1;
+    dsets.clear();
     nodes.clear();
     gheap.clear();
     if (!err.empty()) {

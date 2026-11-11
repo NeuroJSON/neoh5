@@ -316,7 +316,10 @@ class _Attrs:
 class _Node:
     def __init__(self, h, name):
         self.id, self.name = h, name
-        self.attrs = _Attrs(self)
+
+    @property
+    def attrs(self):
+        return _Attrs(self)
 
     def close(self):
         if self.id > 0:
@@ -386,6 +389,9 @@ class Dataset(_Node):
         try:
             t = _T(mt)
             v = np.asarray(value)
+            if v.dtype.kind == "c":
+                h = v.dtype.itemsize // 2
+                v = np.ascontiguousarray(v).view(np.dtype([("r", "<f%d" % h), ("i", "<f%d" % h)]))
             if t.cls == 3 and t.info.is_vlen_str:
                 buf, keep = _tobuf(v, np.dtype(object))
             else:

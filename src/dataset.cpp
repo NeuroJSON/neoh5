@@ -1717,6 +1717,12 @@ DatasetP createDataset(File* f, const TypeP& mtype, const Shape& sp, const DCrea
     if (!pb.empty()) {
         out->add(M_FILTER, pb, 0);
     }
+    Wr ai;
+    ai.u1(0);
+    ai.u1(0);
+    ai.addr(UNDEF);
+    ai.addr(UNDEF);
+    out->add(M_AINFO, ai.b, 0);
     DatasetP d(new Dataset(out));
     d->loaded = true;
     f->dsets[out->addr] = d;

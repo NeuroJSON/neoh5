@@ -279,9 +279,7 @@ NodeP mkgroups(File* f, NodeP from, const std::string& path, bool parents, std::
 DatasetP datasetOf(File* f, const NodeP& n) {
     auto it = f->dsets.find(n->addr);
     if (it != f->dsets.end()) {
-        if (DatasetP d = it->second.lock()) {
-            return d;
-        }
+        return it->second;
     }
     DatasetP d(new Dataset(n));
     f->dsets[n->addr] = d;

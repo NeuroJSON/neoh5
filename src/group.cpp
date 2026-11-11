@@ -444,10 +444,22 @@ static Bytes encodeLinfo(bool track, i64 maxco) {
     return w.b;
 }
 
+static Bytes encodeAinfo() {
+    Wr w;
+    w.u1(0);
+    w.u1(0);
+    w.addr(UNDEF);
+    w.addr(UNDEF);
+    return w.b;
+}
+
 void makeGroup(Node& n) {
     n.add(M_LINFO, encodeLinfo(false, 0));
     Bytes gi(2, 0);
     n.add(M_GINFO, gi);
+    if (n.ver > 1) {
+        n.add(M_AINFO, encodeAinfo());
+    }
     n.lcached = false;
 }
 
@@ -709,6 +721,9 @@ void putAttr(Node& o, const Attr& a) {
         fail("attribute '%s' is too large (%zu bytes) for compact storage", a.name.c_str(), enc.size());
     }
     compactAttrs(o);
+    if (o.ver > 1 && !o.find(M_AINFO)) {    // libhdf5 counts v2-header attributes via this message
+        o.add(M_AINFO, encodeAinfo());
+    }
     i64 co = -1;
     for (size_t i = 0; i < o.msgs.size(); i++)
         if (o.msgs[i].type == M_ATTR && decodeAttr(o.msgs[i].data, o.f).name == a.name) {

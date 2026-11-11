@@ -493,10 +493,11 @@ struct File {
     u32 sbflags = 0;
     Bytes sbraw;                // raw v0/v1 superblock for rewrite
     bool sbdirty = false;
+    u64 eofSaved = UNDEF;         // end-of-file last written to the superblock
     u64 userblock = 0;
 
     std::map<u64, NodeP> nodes;              // open/parsed object headers
-    std::map<u64, std::weak_ptr<Dataset> > dsets;
+    std::map<u64, std::shared_ptr<Dataset> > dsets;   // opened datasets (owns chunk indices)
     std::map<u64, std::shared_ptr<struct GCol> > gheap;   // cached global heap collections
     std::mutex gmtx;
     /* global heap writer */
