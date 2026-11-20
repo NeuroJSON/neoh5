@@ -317,11 +317,11 @@ Shape decodeShape(const Bytes& raw, int sl) {
     for (int i = 0; i < nd; i++) {
         s.dims.push_back(r.len());
     }
-    if (fl & 1)
+    if (fl & 1) {
         for (int i = 0; i < nd; i++) {
             s.maxdims.push_back(r.len());
         }
-    else {
+    } else {
         s.maxdims = s.dims;
     }
     s.sel = s.cls == 0 ? SEL_NONE : SEL_ALL;

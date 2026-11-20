@@ -25,15 +25,15 @@ extern "C" {
 #endif
 
 #if defined(_WIN32) && defined(NEOH5_SHARED)
-    #ifdef NEOH5_BUILD
-        #define NH5API __declspec(dllexport)
-    #else
-        #define NH5API __declspec(dllimport)
-    #endif
-#elif defined(__GNUC__)
-    #define NH5API __attribute__((visibility("default")))
+#ifdef NEOH5_BUILD
+#define NH5API __declspec(dllexport)
 #else
-    #define NH5API
+#define NH5API __declspec(dllimport)
+#endif
+#elif defined(__GNUC__)
+#define NH5API __attribute__((visibility("default")))
+#else
+#define NH5API
 #endif
 
 #define NEOH5_VERSION_MAJOR 0

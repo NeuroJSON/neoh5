@@ -215,6 +215,9 @@ struct FHeap {
             u64 a = getle(rec, f->so), l = getle(rec + f->so, f->sl);
             u64 rid = getle(rec + f->so + f->sl, std::min<size_t>(rl - f->so - f->sl, 8));
             if (rid == hid && out.empty()) {
+                if (l > f->fileSize()) {
+                    fail("huge heap object is larger than the file");
+                }
                 out.resize(l);
                 f->read(a, out.data(), l);
             }
@@ -310,6 +313,9 @@ struct LHeap {
         u64 sz = r.len();
         r.len();
         u64 da = r.addr();
+        if (sz > std::max<u64>(f->fileSize(), f->base + f->eof)) {
+            fail("local heap is larger than the file");
+        }
         data.resize(sz);
         f->read(da, data.data(), sz);
     }
@@ -589,15 +595,21 @@ Attr decodeAttr(const Bytes& raw, File* f) {
         return b;
     };
     Bytes nb = take(ns), tb = take(ts), sb = take(ss);
-    a.name = std::string((const char*)nb.data(), strnlen((const char*)nb.data(), nb.size()));
+    a.name = nb.empty() ? std::string() : std::string((const char*)nb.data(), strnlen((const char*)nb.data(), nb.size()));
     a.type = decodeTypeMsg(tb, (fl & 1) ? 2 : 0, f);
     if (fl & 2) {
         fail("shared dataspaces in attributes are not supported");
     }
     a.shape = decodeShape(sb, f->sl);
-    size_t need = (size_t)(a.shape.npoints() * a.type->size);
-    a.data.assign(r.p, r.p + std::min(need, r.left()));
-    a.data.resize(need, 0);
+    /* the values are stored in the message itself: a size beyond it is a corrupt message */
+    const u64 np = a.shape.npoints(), es = a.type->size;
+
+    if (es && np > (u64)r.left() / es) {
+        fail("attribute data is larger than its message");
+    }
+
+    size_t need = (size_t)(np * es);
+    a.data.assign(r.p, r.p + need);
     return a;
 }
 

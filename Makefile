@@ -49,4 +49,17 @@ test: all
 clean:
 	rm -rf build lib bin
 
-.PHONY: all test clean
+# source formatting; vendored miniz is left as its upstream wrote it
+ASTYLE    ?= astyle
+# capi.cpp and h5api.cpp keep their extern "C" bodies at column 0, which astyle 3.1 would
+# indent; they are formatted by hand in the same style
+PRETTYSRC := $(filter-out src/capi.cpp src/h5api.cpp,$(wildcard src/*.cpp src/*.hpp include/*.h tools/*.c)) \
+             src/zmat/zmatlib.c src/zmat/zmatlib.h
+
+pretty:
+	$(ASTYLE) --style=attach --indent=spaces=4 --indent-modifiers --indent-switches --indent-preproc-block \
+	    --indent-col1-comments --pad-oper --pad-header --align-pointer=type --align-reference=type \
+	    --add-brackets --convert-tabs --keep-one-line-statements --keep-one-line-blocks --lineend=linux \
+	    --preserve-date --suffix=none --formatted $(PRETTYSRC)
+
+.PHONY: all test clean pretty

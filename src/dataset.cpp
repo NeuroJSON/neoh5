@@ -7,12 +7,19 @@
 #include <algorithm>
 #include <atomic>
 #include <thread>
+#ifdef NEOH5_EXTERNAL_DEFLATE
+// the host program supplies the zlib-stream codec (no zlib, miniz or zmat is compiled in)
+extern "C" int neoh5_inflate_hook(const unsigned char* in, size_t n, size_t expect, unsigned char** out, size_t* outn);
+extern "C" int neoh5_deflate_hook(const unsigned char* in, size_t n, int level, int nthread, unsigned char** out,
+                                  size_t* outn);
+#else
 #ifdef NO_ZLIB
     #include "zmat/miniz.h"
 #else
     #include <zlib.h>
 #endif
 #include "zmat/zmatlib.h"
+#endif
 
 namespace nh5 {
 
@@ -92,6 +99,34 @@ static FilterFn userFilter(u16 id) {
 bool filterAvail(u16 id) {
     return id == 1 || id == 2 || id == 3 || userFilter(id) != nullptr;
 }
+#ifdef NEOH5_EXTERNAL_DEFLATE
+static void inflateTo(const Bytes& in, Bytes& out, size_t expect) {
+    unsigned char* ob = nullptr;
+    size_t n = 0;
+
+    if (neoh5_inflate_hook(in.data(), in.size(), expect, &ob, &n) || (!ob && n)) {
+        free(ob);
+        fail("deflate stream corrupt");
+    }
+
+    out.assign(ob, ob + n);
+    free(ob);
+}
+
+static bool deflateFrom(const Bytes& in, Bytes& out, int level, int nth) {
+    unsigned char* ob = nullptr;
+    size_t n = 0;
+
+    if (neoh5_deflate_hook(in.data(), in.size(), level, nth, &ob, &n) || !ob) {
+        free(ob);
+        return false;
+    }
+
+    out.assign(ob, ob + n);
+    free(ob);
+    return true;
+}
+#else
 
 static void inflateTo(const Bytes& in, Bytes& out, size_t expect) {
     out.resize(expect ? expect : in.size() * 4 + 64);
@@ -161,6 +196,7 @@ static bool deflateFrom(const Bytes& in, Bytes& out, int level, int nth) {
     free(ob);
     return true;
 }
+#endif
 
 static int g_inner_threads = 1;   // threads available inside one chunk task
 
@@ -550,8 +586,13 @@ void Dataset::load() {
 }
 
 u64 Dataset::chunkBytes() const {
+    /* HDF5 chunks hold at most 4 GiB; a larger product comes from a corrupt layout */
+    const u64 lim = 0xFFFFFFFFull;
     u64 n = ftype->size;
     for (size_t i = 0; i < st.cdims.size(); i++) {
+        if (st.cdims[i] && n > lim / st.cdims[i]) {
+            fail("chunk is larger than 4 GiB");
+        }
         n *= st.cdims[i];
     }
     return n;

@@ -14,7 +14,8 @@ namespace nh5 {
 
 static const bool HOSTBE = [] {
     u16 x = 1;
-    return *(u8*)&x == 0;
+    const u8* p = reinterpret_cast<const u8*>(&x);
+    return p[0] == 0;
 }();
 
 /* in-memory vlen layouts (match HDF5's hvl_t and char*) */
@@ -925,7 +926,7 @@ static void cvt(Ctx& c, const Type& st, const u8* s, size_t ss, const Type& dt, 
                     obj.assign(b.begin(), b.begin() + len);
                     src = obj.data();
                 } else {
-                    const void* z = memchr(src, 0, slen);
+                    const void* z = src && slen ? memchr(src, 0, slen) : nullptr;
                     if (z) {
                         len = (const u8*)z - src;
                     }

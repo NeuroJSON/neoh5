@@ -62,20 +62,33 @@ u32 lookup3(const void* data, size_t length, u32 initval) {
         k += 12;
     }
     switch (length) {
-        case 12: c += ((u32)k[11]) << 24; /* fallthrough */
-        case 11: c += ((u32)k[10]) << 16; /* fallthrough */
-        case 10: c += ((u32)k[9]) << 8; /* fallthrough */
-        case 9: c += k[8]; /* fallthrough */
-        case 8: b += ((u32)k[7]) << 24; /* fallthrough */
-        case 7: b += ((u32)k[6]) << 16; /* fallthrough */
-        case 6: b += ((u32)k[5]) << 8; /* fallthrough */
-        case 5: b += k[4]; /* fallthrough */
-        case 4: a += ((u32)k[3]) << 24; /* fallthrough */
-        case 3: a += ((u32)k[2]) << 16; /* fallthrough */
-        case 2: a += ((u32)k[1]) << 8; /* fallthrough */
-        case 1: a += k[0];
+        case 12:
+            c += ((u32)k[11]) << 24; /* fallthrough */
+        case 11:
+            c += ((u32)k[10]) << 16; /* fallthrough */
+        case 10:
+            c += ((u32)k[9]) << 8; /* fallthrough */
+        case 9:
+            c += k[8]; /* fallthrough */
+        case 8:
+            b += ((u32)k[7]) << 24; /* fallthrough */
+        case 7:
+            b += ((u32)k[6]) << 16; /* fallthrough */
+        case 6:
+            b += ((u32)k[5]) << 8; /* fallthrough */
+        case 5:
+            b += k[4]; /* fallthrough */
+        case 4:
+            a += ((u32)k[3]) << 24; /* fallthrough */
+        case 3:
+            a += ((u32)k[2]) << 16; /* fallthrough */
+        case 2:
+            a += ((u32)k[1]) << 8; /* fallthrough */
+        case 1:
+            a += k[0];
             break;
-        case 0: return c;
+        case 0:
+            return c;
     }
     c ^= b;
     c -= ROT(b, 14);
@@ -202,6 +215,9 @@ const u8* File::view(u64 a, size_t n, Bytes& tmp) {
     if (map && abs + n <= mapsz) {
         return map + abs;
     }
+    if (n > fileSize() || abs > fileSize() - n) {
+        fail("read beyond the end of the file");   /* a corrupt size or address */
+    }
     tmp.resize(n);
     if (n) {
         preadAll(fd, &tmp[0], n, abs);
@@ -261,6 +277,12 @@ static void mapFile(File* f) {
     }
 #endif
 }
+/* offsets and lengths are 2, 4 or 8 bytes (a corrupt superblock says otherwise) */
+static void checkSizes(int so, int sl) {
+    if ((so != 2 && so != 4 && so != 8) || (sl != 2 && sl != 4 && sl != 8)) {
+        fail("superblock has invalid offset or length sizes");
+    }
+}
 
 FileP File::open(const std::string& p, bool rw) {
     FileP f(new File());
@@ -299,6 +321,7 @@ FileP File::open(const std::string& p, bool rw) {
         preadAll(f->fd, h2, 16, pos + 8);
         f->so = h2[5];
         f->sl = h2[6];
+        checkSizes(f->so, f->sl);
         size_t n = 24 + (f->sbver == 1 ? 4 : 0) + 4 * f->so + (2 * f->so + 24);
         f->sbraw.resize(n);
         preadAll(f->fd, &f->sbraw[0], n, pos);
@@ -323,6 +346,7 @@ FileP File::open(const std::string& p, bool rw) {
         preadAll(f->fd, h2, 4, pos + 8);
         f->so = h2[1];
         f->sl = h2[2];
+        checkSizes(f->so, f->sl);
         size_t n = 12 + 4 * f->so + 4;
         f->sbraw.resize(n);
         preadAll(f->fd, &f->sbraw[0], n, pos);
@@ -808,6 +832,9 @@ Bytes File::gget(u64 col, u32 idx) {
             r.skip(6);
             u64 n = r.len();
             if (i == idx) {
+                if (n > r.left()) {
+                    fail("corrupt global heap");
+                }
                 return Bytes(r.p, r.p + n);
             }
             r.skip((n + 7) / 8 * 8);
@@ -823,6 +850,9 @@ Bytes File::gget(u64 col, u32 idx) {
             fail("bad global heap collection");
         }
         u64 sz = getle(h + 8, sl);
+        if (sz > fileSize()) {
+            fail("global heap collection is larger than the file");
+        }
         g->raw.resize(sz);
         read(col, &g->raw[0], sz);
         Rd r(g->raw.data(), sz, so, sl);
