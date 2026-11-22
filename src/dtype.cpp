@@ -285,6 +285,10 @@ static std::string padname(Rd& r, int ver) {
     return n;
 }
 
+/* the largest element a datatype message may declare (256 MiB): larger sizes only come from
+   corrupt files, and would be allocated as fill values and conversion buffers */
+static const u64 kMaxTypeSize = (u64)1 << 28;
+
 TypeP decodeType(Rd& r, File* f) {
     TypeP t(new Type());
     u8 cv = r.u1();
@@ -292,6 +296,9 @@ TypeP decodeType(Rd& r, File* f) {
     t->cls = (TClass)(cv & 15);
     u32 bf = (u32)r.u(3);
     t->size = r.u4();
+    if (t->size > kMaxTypeSize) {
+        fail("datatype size too large");   /* a corrupt message: no element is this big */
+    }
     switch (t->cls) {
         case T_INT:
         case T_BITS:
@@ -365,8 +372,14 @@ TypeP decodeType(Rd& r, File* f) {
                     for (size_t k = 0; k < ad.size(); k++) {
                         n *= ad[k];
                     }
+                    if (fl.type->size && n > kMaxTypeSize / fl.type->size) {
+                        fail("datatype size too large");
+                    }
                     a->size = (size_t)(n * fl.type->size);
                     fl.type = a;
+                }
+                if (fl.off > t->size || fl.type->size > t->size - fl.off) {
+                    fail("compound member outside its record");   /* corrupt offset or size */
                 }
                 t->fields.push_back(fl);
             }
@@ -378,6 +391,9 @@ TypeP decodeType(Rd& r, File* f) {
         case T_ENUM: {
             size_t nm = bf & 0xffff;
             t->base = decodeType(r, f);
+            if (t->base->size > t->size) {
+                fail("enumeration base larger than the enumeration");
+            }
             for (size_t i = 0; i < nm; i++) {
                 Field fl;
                 fl.name = padname(r, ver);
@@ -402,6 +418,13 @@ TypeP decodeType(Rd& r, File* f) {
                 t->cset = (bf >> 8) & 15;
                 t->base.reset();
             }
+            {
+                /* in the file a variable-length element is its length, a heap address and an index */
+                const u64 need = 4 + (u64)(f ? f->so : 8) + 4;
+                if (t->size < need) {
+                    fail("variable-length datatype smaller than its stored form");
+                }
+            }
             break;
         }
         case T_ARRAY: {
@@ -416,6 +439,18 @@ TypeP decodeType(Rd& r, File* f) {
                 r.skip(4 * nd);
             }
             t->base = decodeType(r, f);
+            {
+                u64 n = 1;
+                for (size_t k = 0; k < t->adims.size(); k++) {
+                    n *= t->adims[k];
+                    if (n > kMaxTypeSize) {
+                        fail("datatype size too large");
+                    }
+                }
+                if (n * t->base->size > t->size) {
+                    fail("array datatype larger than its declared size");
+                }
+            }
             break;
         }
         default:
@@ -739,7 +774,7 @@ static void numconv(const Type& st, const u8* s, size_t ss, const Type& dt, u8* 
                 }
             }
             if (sswap && si != 10) {
-                bswapN(&tmp[0], sb.size, sb.size, m);
+                bswapN(tmp.data(), sb.size, sb.size, m);
             }
             sp = tmp.data();
             sst = si == 10 ? 4 : sb.size;
@@ -921,7 +956,7 @@ static void cvt(Ctx& c, const Type& st, const u8* s, size_t ss, const Type& dt, 
                     tmp.size = slen + 1;
                     tmp.strpad = 1;
                     Bytes b(slen + 1);
-                    strcopy(st, src, slen, tmp, &b[0]);
+                    strcopy(st, src, slen, tmp, b.data());
                     len = strlen((char*)b.data());
                     obj.assign(b.begin(), b.begin() + len);
                     src = obj.data();
@@ -937,7 +972,9 @@ static void cvt(Ctx& c, const Type& st, const u8* s, size_t ss, const Type& dt, 
                     char* p = nullptr;
                     if (!isnull) {
                         p = (char*)malloc(len + 1);
-                        memcpy(p, src, len);
+                        if (len) {
+                            memcpy(p, src, len);
+                        }
                         p[len] = 0;
                     }
                     memcpy(o, &p, sizeof(char*));

@@ -1392,7 +1392,7 @@ void Dataset::write(const Type& mt, const Shape& fsel, const Shape& msel, const 
             Bytes z((size_t)std::min<u64>(total, 1u << 20));
             for (u64 o = 0; o < total; o += z.size()) {
                 u64 k = std::min<u64>(z.size(), total - o);
-                fillpat(&z[0], k / fs);
+                fillpat(z.data(), k / fs);
                 f->write(st.addr + o, z.data(), (size_t)k);
             }
             node->find(M_LAYOUT)->data = encodeLayout(st);
@@ -1508,7 +1508,7 @@ void Dataset::write(const Type& mt, const Shape& fsel, const Shape& msel, const 
             }
         } else {
             cb.resize((size_t)cbytes);
-            fillpat(&cb[0], cel);
+            fillpat(cb.data(), cel);
         }
         for (size_t i = 0; i < ps.size(); i++) {
             const Piece& p = ps[i];
@@ -1699,7 +1699,7 @@ DatasetP createDataset(File* f, const TypeP& mtype, const Shape& sp, const DCrea
         Conv c;
         c.f = f;
         c.dstfile = true;
-        c.run(*opt.filltype, opt.fill.data(), *ft, &fill[0], 1);
+        c.run(*opt.filltype, opt.fill.data(), *ft, fill.data(), 1);
     }
     bool hasfill = false;
     for (size_t i = 0; i < fill.size(); i++) {

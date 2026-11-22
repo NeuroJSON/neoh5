@@ -200,8 +200,11 @@ u64 File::fileSize() {
 }
 
 void File::read(u64 a, void* buf, size_t n) {
+    if (n == 0) {
+        return;                     // nothing to read (buf may be null)
+    }
     u64 abs = base + a;
-    if (map && abs + n <= mapsz) {
+    if (map && n <= mapsz && abs <= mapsz - n) {   /* (no wrap-around for corrupt sizes) */
         memcpy(buf, map + abs, n);
     } else {
         preadAll(fd, buf, n, abs);
@@ -212,7 +215,7 @@ const u8* File::view(u64 a, size_t n, Bytes& tmp) {
         fail("access to undefined address");
     }
     u64 abs = base + a;
-    if (map && abs + n <= mapsz) {
+    if (map && n <= mapsz && abs <= mapsz - n) {   /* (no wrap-around for corrupt sizes) */
         return map + abs;
     }
     if (n > fileSize() || abs > fileSize() - n) {
@@ -220,7 +223,7 @@ const u8* File::view(u64 a, size_t n, Bytes& tmp) {
     }
     tmp.resize(n);
     if (n) {
-        preadAll(fd, &tmp[0], n, abs);
+        preadAll(fd, tmp.data(), n, abs);
     }
     return tmp.data();
 }
@@ -557,6 +560,9 @@ NodeKind Node::kind() {
     return N_UNKNOWN;
 }
 
+/* the most continuation blocks one object header may chain (real files use a few) */
+static const size_t kMaxContinuations = 65536;
+
 static void parseMsgs(Node& n, const u8* p, size_t len, std::vector<std::pair<u64, u64> >& todo) {
     Rd r(p, len, n.f->so, n.f->sl);
     int hs = n.ver == 1 ? 8 : 4 + ((n.oflags & 4) ? 2 : 0);
@@ -628,6 +634,11 @@ NodeP File::node(u64 addr) {
         n->blocks.push_back(std::make_pair(addr + pre, c0));
         parseMsgs(*n, all + pre, c0, todo);
         for (size_t i = 0; i < todo.size(); i++) {
+            /* a continuation holds its signature and checksum (8 bytes); a looping chain of
+               continuations is cut off */
+            if (todo[i].second < 8 || i >= kMaxContinuations) {
+                fail("bad continuation block");
+            }
             Bytes t4;
             const u8* c = view(todo[i].first, todo[i].second, t4);
             if (memcmp(c, "OCHK", 4)) {
@@ -645,6 +656,9 @@ NodeP File::node(u64 addr) {
         n->blocks.push_back(std::make_pair(addr + 16, c0));
         parseMsgs(*n, all, c0, todo);
         for (size_t i = 0; i < todo.size(); i++) {
+            if (i >= kMaxContinuations) {
+                fail("bad continuation block");
+            }
             Bytes t4;
             const u8* c = view(todo[i].first, todo[i].second, t4);
             n->blocks.push_back(todo[i]);
@@ -854,7 +868,7 @@ Bytes File::gget(u64 col, u32 idx) {
             fail("global heap collection is larger than the file");
         }
         g->raw.resize(sz);
-        read(col, &g->raw[0], sz);
+        read(col, g->raw.data(), sz);
         Rd r(g->raw.data(), sz, so, sl);
         r.skip(8 + sl);
         while (r.left() >= (size_t)(8 + sl)) {
