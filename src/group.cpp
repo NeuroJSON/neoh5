@@ -541,7 +541,20 @@ void addLink(Node& g, const Link& l0) {
         l.corder = -1;
     }
     g.add(M_LINK, encodeLink(l));
-    g.lcached = false;
+    if (g.lcached) {
+        /* the sorted list kept up to date: one insertion, not a new listing and sort of
+           every link at the next lookup (adding n links was O(n^2 log n)) */
+        size_t lo = 0, hi = g.lcache.size();
+        while (lo < hi) {       // binary search for the first name not before the new one
+            size_t mid = lo + (hi - lo) / 2;
+            if (g.lcache[mid].name.compare(l.name) < 0) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        g.lcache.insert(g.lcache.begin() + (std::ptrdiff_t)lo, l);
+    }
     if (l.kind == 0) {          // one more hard link to an existing object
         NodeP t = g.f->node(l.addr);
         if (t->fresh) {
@@ -684,6 +697,31 @@ static std::vector<Attr> rawAttrs(Node& o, bool& dense) {
     return v;
 }
 
+/* whether an attribute message has this name, read from its header without decoding it */
+static bool attrNamed(const Bytes& d, const std::string& name) {
+    if (d.size() < 8) {
+        return false;
+    }
+    size_t ns = getle(&d[2], 2), off = d[0] == 3 ? 9 : 8;
+    return ns && off + ns <= d.size() && name.size() + 1 == ns && !memcmp(&d[off], name.data(), name.size());
+}
+
+/* whether the attributes live in dense storage (a fractal heap and a name index) */
+static bool denseAttrs(Node& o) {
+    Msg* m = o.find(M_AINFO);
+    if (!m) {
+        return false;
+    }
+    Rd r = o.f->rd(m->data.data(), m->data.size());
+    r.u1();
+    u8 fl = r.u1();
+    if (fl & 1) {
+        r.u2();
+    }
+    u64 fh = r.addr(), nb = r.addr();
+    return fh != UNDEF && nb != UNDEF;
+}
+
 std::vector<Attr> listAttrs(Node& o) {
     bool dense;
     return rawAttrs(o, dense);
@@ -694,17 +732,13 @@ bool findAttr(Node& o, const std::string& name, Attr& out) {
         if (o.msgs[i].type == M_ATTR) {
             // cheap name peek before a full decode
             const Bytes& d = o.msgs[i].data;
-            if (d.size() < 8) {
-                continue;
-            }
-            size_t ns = getle(&d[2], 2), off = d[0] == 3 ? 9 : 8;
-            if (ns && off + ns <= d.size() && name.size() + 1 == ns && !memcmp(&d[off], name.data(), name.size())) {
+            if (attrNamed(d, name)) {
                 out = decodeAttr(d, o.f);
                 out.corder = o.msgs[i].corder;
                 return true;
             }
         }
-    if (o.find(M_AINFO)) {
+    if (denseAttrs(o)) {
         std::vector<Attr> v = listAttrs(o);
         for (size_t i = 0; i < v.size(); i++)
             if (v[i].name == name) {
@@ -716,6 +750,9 @@ bool findAttr(Node& o, const std::string& name, Attr& out) {
 }
 
 static void compactAttrs(Node& o) {
+    if (!denseAttrs(o)) {
+        return;
+    }
     bool dense;
     std::vector<Attr> v = rawAttrs(o, dense);
     if (!dense) {
@@ -753,7 +790,7 @@ void putAttr(Node& o, const Attr& a) {
     }
     i64 co = -1;
     for (size_t i = 0; i < o.msgs.size(); i++)
-        if (o.msgs[i].type == M_ATTR && decodeAttr(o.msgs[i].data, o.f).name == a.name) {
+        if (o.msgs[i].type == M_ATTR && attrNamed(o.msgs[i].data, a.name)) {
             o.msgs[i].data = enc;
             o.dirty = true;
             return;
@@ -772,7 +809,7 @@ void putAttr(Node& o, const Attr& a) {
 bool delAttr(Node& o, const std::string& name) {
     compactAttrs(o);
     for (size_t i = 0; i < o.msgs.size(); i++)
-        if (o.msgs[i].type == M_ATTR && decodeAttr(o.msgs[i].data, o.f).name == name) {
+        if (o.msgs[i].type == M_ATTR && attrNamed(o.msgs[i].data, name)) {
             o.msgs.erase(o.msgs.begin() + i);
             o.dirty = true;
             return true;

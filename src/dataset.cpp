@@ -1185,7 +1185,7 @@ void Dataset::read(const Type& mt, const Shape& fsel, const Shape& msel, void* v
                 work.push_back(Piece{segs[i].coff + o, segs[i].ord + o, std::min(SPLIT, segs[i].n - o)});
             }
         }
-        int nth = (n * fs > (32u << 20) && !ft.hasvlen()) ? nthreads() : 1;
+        int nth = (n * fs >= (8u << 20) && !ft.hasvlen()) ? nthreads() : 1;
         if (!hasdata) {
             fillsrc(SPLIT);
         }
@@ -1389,8 +1389,9 @@ void Dataset::write(const Type& mt, const Shape& fsel, const Shape& msel, const 
         if (st.cls == 1 && st.addr == UNDEF) {      // late allocation
             st.addr = f->alloc(total);
             st.size = total;
-            Bytes z((size_t)std::min<u64>(total, 1u << 20));
-            for (u64 o = 0; o < total; o += z.size()) {
+            // the fill is written only where this write does not cover the dataset
+            Bytes z((size_t)std::min<u64>(n == space.npoints() ? 0 : total, 1u << 20));
+            for (u64 o = 0; o < total && !z.empty(); o += z.size()) {
                 u64 k = std::min<u64>(z.size(), total - o);
                 fillpat(z.data(), k / fs);
                 f->write(st.addr + o, z.data(), (size_t)k);
@@ -1412,6 +1413,10 @@ void Dataset::write(const Type& mt, const Shape& fsel, const Shape& msel, const 
         Bytes tmp;
         for (size_t i = 0; i < segs.size(); i++) {
             const Piece& p = segs[i];
+            if (st.cls == 1 && noconv && mm.linear) {    // the caller's buffer as it is: one write
+                f->write(st.addr + p.coff * fs, buf + (mm.base + p.ord) * ms, (size_t)(p.n * fs));
+                continue;
+            }
             const u64 STEP = std::max<u64>(1, (16u << 20) / fs);
             for (u64 o = 0; o < p.n; o += STEP) {
                 u64 k = std::min(STEP, p.n - o);
