@@ -486,6 +486,7 @@ struct File {
     std::string path;
     const u8* map = nullptr;
     size_t mapsz = 0;
+    std::vector<std::pair<const u8*, size_t> > oldmaps;   // earlier maps (views into them stay valid until close)
     u64 base = 0;               // absolute address of superblock base
     u64 sbpos = 0;              // absolute superblock position
     int sbver = 2, so = 8, sl = 8;
@@ -514,6 +515,7 @@ struct File {
     static std::shared_ptr<File> create(const std::string& p, bool excl, u64 userblock = 0);
     void read(u64 a, void* buf, size_t n);
     const u8* view(u64 a, size_t n, Bytes& tmp);
+    void cover(u64 a, u64 n);   // map again when [a, a + n) lies past the map (single-threaded)
     void write(u64 a, const void* buf, size_t n);
     u64 alloc(u64 n, u64 align = 8);
     Rd rd(const u8* p, size_t n) {

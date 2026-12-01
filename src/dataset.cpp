@@ -1188,6 +1188,14 @@ void Dataset::read(const Type& mt, const Shape& fsel, const Shape& msel, void* v
         int nth = (n * fs >= (8u << 20) && !ft.hasvlen()) ? nthreads() : 1;
         if (!hasdata) {
             fillsrc(SPLIT);
+        } else if (st.cls != 0 && n * fs >= (1u << 20) && !segs.empty()) {
+            // the whole range once, so the copies below run from the map (a file written since it was opened)
+            u64 lo = segs[0].coff, hi = 0;
+            for (const Piece& p : segs) {
+                lo = std::min(lo, p.coff);
+                hi = std::max(hi, p.coff + p.n);
+            }
+            f->cover(st.addr + lo * fs, (hi - lo) * fs);
         }
         pfor(work.size(), nth, [&](size_t i) {
             const Piece& p = work[i];

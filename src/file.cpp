@@ -210,6 +210,33 @@ void File::read(u64 a, void* buf, size_t n) {
         preadAll(fd, buf, n, abs);
     }
 }
+void File::cover(u64 a, u64 n) {
+#ifndef _WIN32
+    // a large range past the map (a file that grew since it was opened, as one being written):
+    // map the file again, so reads copy from the page cache without a read call; the old map is
+    // kept until close, as views into it may still be in use. Not thread-safe: call it before
+    // reading from several threads.
+    u64 abs = base + a;
+    if (map && n <= mapsz && abs <= mapsz - n) {
+        return;
+    }
+    u64 sz = fileSize();
+    if (abs > sz || n > sz - abs) {
+        return;
+    }
+    void* m = mmap(nullptr, sz, PROT_READ, MAP_SHARED, fd, 0);
+    if (m != MAP_FAILED) {
+        if (map) {
+            oldmaps.emplace_back(map, mapsz);
+        }
+        map = (const u8*)m;
+        mapsz = sz;
+    }
+#else
+    (void)a;
+    (void)n;
+#endif
+}
 const u8* File::view(u64 a, size_t n, Bytes& tmp) {
     if (a == UNDEF) {
         fail("access to undefined address");
@@ -482,6 +509,10 @@ void File::close() {
     if (map) {
         munmap((void*)map, mapsz);
     }
+    for (auto& m : oldmaps) {
+        munmap((void*)m.first, m.second);
+    }
+    oldmaps.clear();
     ::close(fd);
 #else
     ::_close(fd);
