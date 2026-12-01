@@ -1401,15 +1401,23 @@ void Dataset::write(const Type& mt, const Shape& fsel, const Shape& msel, const 
         }
         std::vector<Piece> segs;
         u64 ord = 0;
-        fsel.rows([&](const u64 * c, u64 l) {
-            u64 fo = r ? lin(c, space.dims) : 0;
-            if (!segs.empty() && segs.back().coff + segs.back().n == fo) {
-                segs.back().n += l;
-            } else {
-                segs.push_back(Piece{fo, ord, l});
-            }
-            ord += l;
-        });
+        bool whole = fsel.sel == SEL_ALL && n == space.npoints();
+        for (size_t i = 0; whole && i < fsel.offset.size(); i++) {
+            whole = fsel.offset[i] == 0;
+        }
+        if (whole) {                // the whole dataset: one run (an N x 1 extent has N rows of one)
+            segs.push_back(Piece{0, 0, n});
+        } else {
+            fsel.rows([&](const u64 * c, u64 l) {
+                u64 fo = r ? lin(c, space.dims) : 0;
+                if (!segs.empty() && segs.back().coff + segs.back().n == fo) {
+                    segs.back().n += l;
+                } else {
+                    segs.push_back(Piece{fo, ord, l});
+                }
+                ord += l;
+            });
+        }
         Bytes tmp;
         for (size_t i = 0; i < segs.size(); i++) {
             const Piece& p = segs[i];
