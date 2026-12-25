@@ -9,6 +9,13 @@
 #include <algorithm>
 #include <fcntl.h>
 #include <sys/stat.h>
+/* Windows has no mmap, and Emscripten's copies the file: a later write would not be seen through it */
+#if defined(_WIN32) || defined(__EMSCRIPTEN__)
+    #define NEOH5_NO_MAPS 1
+#else
+    #define NEOH5_NO_MAPS 0
+#endif
+
 #ifdef _WIN32
     #include <io.h>
     #include <windows.h>
@@ -211,7 +218,7 @@ void File::read(u64 a, void* buf, size_t n) {
     }
 }
 void File::cover(u64 a, u64 n) {
-#ifndef _WIN32
+#if !NEOH5_NO_MAPS
     // a large range past the map (a file that grew since it was opened, as one being written):
     // map the file again, so reads copy from the page cache without a read call; the old map is
     // kept until close, as views into it may still be in use. Not thread-safe: call it before
@@ -296,7 +303,9 @@ File::~File() {
 }
 
 static void mapFile(File* f) {
-#ifndef _WIN32
+#if NEOH5_NO_MAPS
+    (void)f;
+#else
     u64 sz = f->fileSize();
     if (sz) {
         void* m = mmap(nullptr, sz, PROT_READ, MAP_SHARED, f->fd, 0);
