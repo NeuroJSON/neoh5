@@ -198,6 +198,12 @@ static bool deflateFrom(const Bytes& in, Bytes& out, int level, int nth) {
 }
 #endif
 
+/* the name stored with the filter, or the usual one of the filters HDF5 defines */
+static const char* filterName(const Filter& f) {
+    static const char* const known[] = {"none", "deflate", "shuffle", "fletcher32", "szip", "nbit", "scaleoffset"};
+    return !f.name.empty() ? f.name.c_str() : (f.id < 7 ? known[f.id] : "unnamed");
+}
+
 static int g_inner_threads = 1;   // threads available inside one chunk task
 
 void unfilter(const std::vector<Filter>& fl, u32 mask, Bytes& buf, size_t expect) {
@@ -246,11 +252,10 @@ void unfilter(const std::vector<Filter>& fl, u32 mask, Bytes& buf, size_t expect
             }
             default: {
                 FilterFn fn = userFilter(f.id);
+                /* "optional" lets a writer leave the filter out, and it records that in the chunk's
+                   mask: a chunk that went through the filter can't be read without it */
                 if (!fn) {
-                    if (f.flags & 1) {
-                        break;
-                    }
-                    fail("filter %u (%s) is not available", f.id, f.name.c_str());
+                    fail("filter %u (%s) is not available", f.id, filterName(f));
                 }
                 size_t bs = buf.size();
                 void* p = malloc(bs ? bs : 1);

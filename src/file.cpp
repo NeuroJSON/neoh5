@@ -653,7 +653,7 @@ NodeP File::node(u64 addr) {
         n->oflags = h[5];
         size_t pre = 6;
         Bytes t2;
-        const u8* q = view(addr, 6 + 16 + 4 + 8, t2);
+        const u8* q = view(addr, 6 + ((n->oflags & 0x20) ? 16 : 0) + ((n->oflags & 0x10) ? 4 : 0) + (1 << (n->oflags & 3)), t2);
         if (n->oflags & 0x20) {
             for (int i = 0; i < 4; i++) {
                 n->times[i] = (u32)getle(q + pre + 4 * i, 4);
@@ -730,6 +730,16 @@ NodeP File::newNode(size_t reserve) {
 }
 
 void File::saveNode(Node& n) {
+    std::vector<Msg> dense;
+    const bool spill = n.ver > 1 && attrsTooLarge(n);
+    if (spill) {
+        dense = denseAttrMsgs(n);
+    }
+    const std::vector<Msg>& msgs = spill ? dense : n.msgs;
+    for (size_t k = 0; k < msgs.size(); k++)
+        if (msgs[k].data.size() > 65528) {    // its size is stored in 16 bits
+            fail("object header message of type %d is too large (%zu bytes)", msgs[k].type, msgs[k].data.size());
+        }
     int hs = n.ver == 1 ? 8 : 4 + ((n.oflags & 4) ? 2 : 0);
     size_t contsz = hs + so + sl;
     auto msz = [&](const Msg & m) -> size_t {
@@ -744,8 +754,8 @@ void File::saveNode(Node& n) {
     for (size_t b = 0; ; b++) {
         if (b >= n.blocks.size()) {
             size_t rest = 0;
-            for (size_t k = i; k < n.msgs.size(); k++) {
-                rest += msz(n.msgs[k]);
+            for (size_t k = i; k < msgs.size(); k++) {
+                rest += msz(msgs[k]);
             }
             u64 extra = n.ver == 1 ? 0 : 8;
             u64 sz = rest + 64 + rest / 4;
@@ -772,13 +782,13 @@ void File::saveNode(Node& n) {
                 }
             }
         };
-        while (i < n.msgs.size()) {
-            size_t need = msz(n.msgs[i]);
-            size_t room = cap - w.size() - (i + 1 < n.msgs.size() ? contsz : 0);
-            if (need > room && !(i + 1 == n.msgs.size() && need <= cap - w.size())) {
+        while (i < msgs.size()) {
+            size_t need = msz(msgs[i]);
+            size_t room = cap - w.size() - (i + 1 < msgs.size() ? contsz : 0);
+            if (need > room && !(i + 1 == msgs.size() && need <= cap - w.size())) {
                 break;
             }
-            const Msg& m = n.msgs[i];
+            const Msg& m = msgs[i];
             size_t d = need - hs;
             hdr(m.type, d, m.flags, m.corder);
             w.raw(m.data.data(), m.data.size());
@@ -786,7 +796,7 @@ void File::saveNode(Node& n) {
             nmsg++;
             i++;
         }
-        bool more = i < n.msgs.size();
+        bool more = i < msgs.size();
         if (more) {
             if (cap - w.size() < contsz) {
                 fail("object header chunk too small");
@@ -794,8 +804,8 @@ void File::saveNode(Node& n) {
             // continuation to next block (allocated lazily above on next pass)
             if (b + 1 >= n.blocks.size()) {
                 size_t rest = 0;
-                for (size_t k = i; k < n.msgs.size(); k++) {
-                    rest += msz(n.msgs[k]);
+                for (size_t k = i; k < msgs.size(); k++) {
+                    rest += msz(msgs[k]);
                 }
                 u64 sz = rest + contsz + 64 + rest / 4;
                 if (n.ver == 1) {

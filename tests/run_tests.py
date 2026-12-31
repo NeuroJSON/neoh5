@@ -29,6 +29,7 @@ run("generate corpus with h5py", [sys.executable, os.path.join(here, "gen_corpus
 files = [os.path.join(corpus, f) for f in sorted(os.listdir(corpus)) if f.endswith(".h5") and f != "other.h5"]
 run("read: NeoH5 vs h5py", [sys.executable, os.path.join(here, "compare_read.py")] + files)
 run("write: NeoH5 files read by libhdf5", [sys.executable, os.path.join(here, "test_write.py"), os.path.join(work, "w")])
+run("features beyond the corpus", [sys.executable, os.path.join(here, "test_features.py"), os.path.join(work, "f")])
 
 # the same HDF5 C program built against libhdf5 and NeoH5
 inc = "/usr/include/hdf5/serial"

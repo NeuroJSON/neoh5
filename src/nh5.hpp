@@ -369,6 +369,7 @@ struct Node {
     bool fresh = false;                         // created but not linked yet
     bool lcached = false;                       // link listing cache
     std::vector<Link> lcache;
+    std::map<std::string, std::pair<u64, u64> > spilled;   // attribute -> its (addr, size) in dense storage
     explicit Node(File* f_, u64 a) : f(f_), addr(a) {}
     Msg* find(u16 type, int nth = 0);
     void add(u16 type, const Bytes& d, u8 fl = 0);
@@ -398,6 +399,8 @@ std::vector<Attr> listAttrs(Node& o);
 bool findAttr(Node& o, const std::string& name, Attr& out);
 void putAttr(Node& o, const Attr& a);                     // add or replace
 bool delAttr(Node& o, const std::string& name);
+bool attrsTooLarge(const Node& o);                        // an attribute does not fit a header message
+std::vector<Msg> denseAttrMsgs(Node& o);                  // write dense storage, return the header's messages
 Attr decodeAttr(const Bytes& raw, File* f);
 Bytes encodeAttr(const Attr& a);
 

@@ -26,8 +26,8 @@ struct BT2 {
     std::vector<int> cumsz;
     BT2(File* f_, u64 a) : f(f_) {
         Bytes t;
-        const u8* p = f->view(a, 16 + 2 * f->so + f->sl, t);
-        Rd r = f->rd(p, 16 + 2 * f->so + f->sl);
+        const u8* p = f->view(a, 18 + f->so + f->sl, t);
+        Rd r = f->rd(p, 18 + f->so + f->sl);
         r.sig("BTHD");
         r.u1();
         r.u1();
@@ -106,8 +106,8 @@ struct FHeap {
     FHeap(File* f_, u64 a) : f(f_), addr(a) {
         Bytes t;
         size_t n = 4 + 1 + 2 + 2 + 1 + 4 + 12 * f->sl + 3 * f->so + 2 + 2 + 2 + 2;
-        const u8* p = f->view(a, n + 64, t);
-        Rd r = f->rd(p, n + 64);
+        const u8* p = f->view(a, n, t);
+        Rd r = f->rd(p, n);
         r.sig("FRHP");
         r.u1();
         idlen = r.u2();
@@ -749,6 +749,159 @@ bool findAttr(Node& o, const std::string& name, Attr& out) {
     return false;
 }
 
+/* the largest attribute kept as a header message, whose size field has 16 bits */
+static const size_t kMaxAttrMsg = 65000;
+
+bool attrsTooLarge(const Node& o) {
+    for (size_t i = 0; i < o.msgs.size(); i++)
+        if (o.msgs[i].type == M_ATTR && o.msgs[i].data.size() > kMaxAttrMsg) {
+            return true;
+        }
+    return false;
+}
+
+/* a version 2 B-tree whose records all sit in the root leaf; recs are in key order */
+static u64 writeBT2Leaf(File* f, int type, size_t recsz, const std::vector<Bytes>& recs) {
+    size_t nodesz = 512;
+    while (nodesz < 10 + recs.size() * recsz) {
+        nodesz *= 2;
+    }
+    u64 root = f->alloc(nodesz);
+    Wr l = f->wr();
+    l.sig("BTLF");
+    l.u1(0);
+    l.u1(type);
+    for (size_t i = 0; i < recs.size(); i++) {
+        l.raw(recs[i].data(), recs[i].size());
+    }
+    l.cksum();
+    l.zeros(nodesz - l.size());
+    f->write(root, l.b.data(), l.size());
+    Wr h = f->wr();
+    h.sig("BTHD");
+    h.u1(0);
+    h.u1(type);
+    h.u4(nodesz);
+    h.u2(recsz);
+    h.u2(0);                  // depth
+    h.u1(100);                // split and merge percentages
+    h.u1(40);
+    h.addr(root);
+    h.u2(recs.size());
+    h.len(recs.size());
+    h.cksum();
+    u64 a = f->alloc(h.size());
+    f->write(a, h.b.data(), h.size());
+    return a;
+}
+
+/* Dense attribute storage: a fractal heap that holds every attribute as a "huge" object of its
+ * own, found through the heap's B-tree, and the B-tree of attribute names. The attributes stay in
+ * o.msgs as messages; what is returned is the header with the storage's address in their place. */
+std::vector<Msg> denseAttrMsgs(Node& o) {
+    File* f = o.f;
+    const int IDLEN = 8;
+    std::vector<Msg> out;
+    std::vector<Bytes> huge;
+    struct Name {
+        u32 hash;
+        std::string name;
+        Bytes rec;
+    };
+    std::vector<Name> names;
+    std::map<std::string, std::pair<u64, u64> > used;
+    u64 total = 0;
+    size_t info = (size_t) - 1;
+    for (size_t i = 0; i < o.msgs.size(); i++) {
+        const Msg& m = o.msgs[i];
+        if (m.type == M_AINFO) {
+            info = out.size();
+        }
+        if (m.type != M_ATTR) {
+            out.push_back(m);
+            continue;
+        }
+        Name n;
+        n.name = decodeAttr(m.data, f).name;
+        n.hash = lookup3(n.name.data(), n.name.size());
+        std::pair<u64, u64> at(UNDEF, 0);
+        auto old = o.spilled.find(n.name);
+        if (old != o.spilled.end() && old->second.second >= m.data.size()) {
+            at = old->second;      // written before through this handle: the same place again
+        } else {
+            at = std::make_pair(f->alloc(m.data.size()), (u64)m.data.size());
+        }
+        f->write(at.first, m.data.data(), m.data.size());
+        used[n.name] = at;
+        total += m.data.size();
+        Wr h = f->wr();
+        h.addr(at.first);
+        h.len(m.data.size());
+        h.len(huge.size() + 1);    // object numbers start at 1
+        huge.push_back(h.b);
+        Wr r;
+        r.u1(1 << 4);              // heap id: a huge object, by number
+        r.u(huge.size(), IDLEN - 1);
+        r.u1(0);
+        r.u4(m.corder);
+        r.u4(n.hash);
+        n.rec = r.b;
+        names.push_back(n);
+    }
+    if (info == (size_t) - 1) {
+        fail("attribute information message missing");
+    }
+    o.spilled.swap(used);
+    std::sort(names.begin(), names.end(), [](const Name & a, const Name & b) {
+        return a.hash != b.hash ? a.hash < b.hash : a.name < b.name;
+    });
+    std::vector<Bytes> nrec;
+    for (size_t i = 0; i < names.size(); i++) {
+        nrec.push_back(names[i].rec);
+    }
+    Wr h = f->wr();
+    h.sig("FRHP");
+    h.u1(0);
+    h.u2(IDLEN);
+    h.u2(0);                       // no filters
+    h.u1(2);                       // direct blocks carry checksums
+    h.u4(4096);                    // largest managed object
+    h.len(huge.size());            // last huge object number given out
+    h.addr(writeBT2Leaf(f, 1, f->so + 2 * f->sl, huge));
+    h.len(0);                      // managed space: free, its manager, total, allocated, iterator, objects
+    h.addr(UNDEF);
+    for (int i = 0; i < 4; i++) {
+        h.len(0);
+    }
+    h.len(total);                  // huge objects: bytes and number
+    h.len(huge.size());
+    h.len(0);                      // tiny objects: bytes and number
+    h.len(0);
+    h.u2(4);                       // doubling table: width, first and largest direct block, heap bits, rows
+    h.len(1024);
+    h.len(65536);
+    h.u2(40);
+    h.u2(1);
+    h.addr(UNDEF);
+    h.u2(0);
+    h.cksum();
+    u64 heap = f->alloc(h.size());
+    f->write(heap, h.b.data(), h.size());
+    Rd r = f->rd(out[info].data.data(), out[info].data.size());
+    r.u1();
+    u8 fl = r.u1();
+    Wr w = f->wr();
+    w.u1(0);
+    w.u1(fl & 1);
+    if (fl & 1) {
+        w.u2(r.u2());
+    }
+    w.addr(heap);
+    w.addr(writeBT2Leaf(f, 8, IDLEN + 1 + 4 + 4, nrec));
+    out[info].data = w.b;
+    return out;
+}
+
 static void compactAttrs(Node& o) {
     if (!denseAttrs(o)) {
         return;
@@ -781,8 +934,8 @@ static void compactAttrs(Node& o) {
 
 void putAttr(Node& o, const Attr& a) {
     Bytes enc = encodeAttr(a);
-    if (enc.size() > 65000) {
-        fail("attribute '%s' is too large (%zu bytes) for compact storage", a.name.c_str(), enc.size());
+    if (enc.size() > kMaxAttrMsg && o.ver == 1) {
+        fail("attribute '%s' (%zu bytes) is too large for an object in the format before HDF5 1.8", a.name.c_str(), enc.size());
     }
     compactAttrs(o);
     if (o.ver > 1 && !o.find(M_AINFO)) {    // libhdf5 counts v2-header attributes via this message
