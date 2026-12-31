@@ -132,6 +132,9 @@ struct FHeap {
         offb = (maxbits + 7) / 8;
         lenb = std::min<int>((log2floor(maxdirect) + 7) / 8, log2floor(maxman) / 8 + 1);
         maxdrows = log2floor(maxdirect) - log2floor(start) + 2;
+        if (!width || !start || (start >> 48) || !maxdirect || !maxman || offb < 1 || offb > 8 || lenb > 8 || currows > 64) {
+            fail("bad fractal heap header");
+        }
     }
     u64 rowsize(int r) const {
         return r == 0 ? start : start << (r - 1);
@@ -142,7 +145,7 @@ struct FHeap {
         if (memcmp(p, "FHDB", 4)) {
             fail("bad fractal heap direct block");
         }
-        if (off + len > sz) {
+        if (off > sz || len > sz - off) {
             fail("fractal heap object out of range");
         }
         return Bytes(p + off, p + off + len);
@@ -190,22 +193,37 @@ struct FHeap {
         }
     }
     Bytes get(const u8* id, size_t n) {
+        if (!n) {
+            fail("bad fractal heap identifier");
+        }
         int type = (id[0] >> 4) & 3;
         if (type == 0) {
+            if (n < (size_t)(1 + offb + lenb)) {
+                fail("bad fractal heap identifier");
+            }
             u64 off = getle(id + 1, offb), len = getle(id + 1 + offb, lenb);
             return managed(off, len);
         }
         if (type == 2) {
             if (idlen <= 18) {
                 size_t l = (id[0] & 15) + 1;
+                if (l > n - 1) {
+                    fail("bad fractal heap identifier");
+                }
                 return Bytes(id + 1, id + 1 + l);
             }
-            size_t l = (((id[0] & 15) << 8) | id[1]) + 1;
+            size_t l = n < 2 ? n : (((id[0] & 15) << 8) | id[1]) + 1;
+            if (l + 2 > n) {
+                fail("bad fractal heap identifier");
+            }
             return Bytes(id + 2, id + 2 + l);
         }
         // huge object
         if (!filtlen && n >= (size_t)(1 + f->so + f->sl)) {
             u64 a = getle(id + 1, f->so), l = getle(id + 1 + f->so, f->sl);
+            if (l > f->fileSize()) {
+                fail("huge heap object is larger than the file");
+            }
             Bytes b(l);
             f->read(a, b.data(), l);
             return b;
@@ -213,6 +231,9 @@ struct FHeap {
         u64 hid = getle(id + 1, std::min<size_t>(n - 1, 8));
         Bytes out;
         bt2Iterate(f, hugebt, [&](const u8 * rec, size_t rl) {
+            if (rl <= (size_t)(f->so + f->sl)) {
+                fail("bad record of a huge heap object");
+            }
             u64 a = getle(rec, f->so), l = getle(rec + f->so, f->sl);
             u64 rid = getle(rec + f->so + f->sl, std::min<size_t>(rl - f->so - f->sl, 8));
             if (rid == hid && out.empty()) {
@@ -230,6 +251,31 @@ struct FHeap {
 Bytes fheapGet(File* f, u64 hdr, const u8* id, size_t idlen) {
     FHeap h(f, hdr);
     return h.get(id, idlen);
+}
+Bytes sharedGet(File* f, u16 type, const u8* id, size_t idlen) {
+    for (size_t i = 0; i < f->shared.size() && type < 16; i++)      // the bit of a type is its number in object headers
+        if (((f->shared[i].first >> type) & 1) && f->shared[i].second != UNDEF) {
+            return fheapGet(f, f->shared[i].second, id, idlen);
+        }
+    fail("a shared header message (type %d) is missing from the file's table", type);
+}
+Bytes sharedMsg(File* f, u16 type, const Bytes& raw) {
+    Rd r = f->rd(raw.data(), raw.size());
+    const int ver = r.u1(), kind = r.u1();
+    if (ver == 3 && kind == 1) {
+        r.need(8);
+        return sharedGet(f, type, r.p, 8);
+    }
+    if (ver == 1) {
+        r.skip(6);
+    }
+    Hops guard;
+    NodeP n = f->node(r.addr());
+    Msg* m = n->find(type);
+    if (!m) {
+        fail("a shared header message (type %d) is missing from its object", type);
+    }
+    return m->data;
 }
 size_t fheapIdLen(File* f, u64 hdr) {
     FHeap h(f, hdr);
@@ -611,10 +657,7 @@ Attr decodeAttr(const Bytes& raw, File* f) {
     Bytes nb = take(ns), tb = take(ts), sb = take(ss);
     a.name = nb.empty() ? std::string() : std::string((const char*)nb.data(), strnlen((const char*)nb.data(), nb.size()));
     a.type = decodeTypeMsg(tb, (fl & 1) ? 2 : 0, f);
-    if (fl & 2) {
-        fail("shared dataspaces in attributes are not supported");
-    }
-    a.shape = decodeShape(sb, f->sl);
+    a.shape = decodeShape((fl & 2) ? sharedMsg(f, M_SPACE, sb) : sb, f->sl);
     /* the values are stored in the message itself: a size beyond it is a corrupt message */
     const u64 np = a.shape.npoints(), es = a.type->size;
 
@@ -682,10 +725,7 @@ static std::vector<Attr> rawAttrs(Node& o, bool& dense) {
             FHeap heap(f, fh);
             std::vector<Attr> d;
             bt2Iterate(f, nb, [&](const u8 * rec, size_t) {
-                if (rec[8] & 2) {
-                    fail("shared attributes are not supported");
-                }
-                Bytes ob = heap.get(rec, 8);
+                Bytes ob = (rec[8] & 2) ? sharedGet(f, M_ATTR, rec, 8) : heap.get(rec, 8);
                 d.push_back(decodeAttr(ob, f));
                 d.back().corder = (i64)getle(rec + 9, 4);
             });
@@ -976,18 +1016,17 @@ static bool isAbsolute(const std::string& p) {
     return !p.empty() && (p[0] == '/' || p[0] == '\\' || (p.size() > 1 && p[1] == ':'));
 }
 
-/* the file an external link names: in the directories of HDF5_EXT_PREFIX, then that of the file
- * with the link, then as given; an absolute name as given, then by its last part in those places */
-static FileP openLinked(File* f, const Link& l) {
+/* the file that another one names: in the directories of prefix, then that of the naming file,
+ * then as given; an absolute name as given, then by its last part in those places */
+FileP findLinked(File* f, const std::string& given, const std::string& prefix) {
     std::vector<std::string> dirs, tries;
-    const char* env = getenv("HDF5_EXT_PREFIX");
 #ifdef _WIN32
     const char* const seps = "/\\", listsep = ';';
 #else
     const char* const seps = "/";
     const char listsep = ':';
 #endif
-    for (std::string s = env ? env : ""; !s.empty();) {
+    for (std::string s = prefix; !s.empty();) {
         size_t k = s.find(listsep);
         if (k != 0) {
             dirs.push_back(s.substr(0, k) + "/");
@@ -996,7 +1035,7 @@ static FileP openLinked(File* f, const Link& l) {
     }
     size_t k = f->path.find_last_of(seps);
     dirs.push_back(k == std::string::npos ? "" : f->path.substr(0, k + 1));
-    std::string name = l.extfile;
+    std::string name = given;
     if (isAbsolute(name)) {
         tries.push_back(name);
         name = name.substr(name.find_last_of(seps) + 1);
@@ -1017,25 +1056,17 @@ static FileP openLinked(File* f, const Link& l) {
         }
         return openFile(tries[i], false);
     }
-    fail("external link '%s': cannot find the file '%s'", l.name.c_str(), l.extfile.c_str());
+    return FileP();
 }
 
-/* links followed through nested walks: more are a loop */
-struct Hops {
-    static int& depth() {
-        static thread_local int d = 0;
-        return d;
+static FileP openLinked(File* f, const Link& l) {
+    const char* env = getenv("HDF5_EXT_PREFIX");
+    FileP t = findLinked(f, l.extfile, env ? env : "");
+    if (!t) {
+        fail("external link '%s': cannot find the file '%s'", l.name.c_str(), l.extfile.c_str());
     }
-    Hops() {
-        if (depth() >= 32) {
-            fail("too many soft or external link hops");
-        }
-        depth()++;
-    }
-    ~Hops() {
-        depth()--;
-    }
-};
+    return t;
+}
 
 NodeP walk(File* f, NodeP from, const std::string& path, bool follow, Link* last) {
     struct Hold {

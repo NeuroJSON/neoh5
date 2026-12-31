@@ -686,6 +686,18 @@ typedef herr_t (*H5E_walk2_t)(unsigned n, const H5E_error2_t* err_desc, void* cl
 #define H5Pset_hyper_vector_size neoh5_H5Pset_hyper_vector_size
 #define H5Pset_istore_k neoh5_H5Pset_istore_k
 #define H5Pset_layout neoh5_H5Pset_layout
+#define H5Pset_virtual neoh5_H5Pset_virtual
+#define H5Pget_virtual_count neoh5_H5Pget_virtual_count
+#define H5Pget_virtual_vspace neoh5_H5Pget_virtual_vspace
+#define H5Pget_virtual_srcspace neoh5_H5Pget_virtual_srcspace
+#define H5Pget_virtual_filename neoh5_H5Pget_virtual_filename
+#define H5Pget_virtual_dsetname neoh5_H5Pget_virtual_dsetname
+#define H5Pset_virtual_view neoh5_H5Pset_virtual_view
+#define H5Pget_virtual_view neoh5_H5Pget_virtual_view
+#define H5Pset_virtual_printf_gap neoh5_H5Pset_virtual_printf_gap
+#define H5Pget_virtual_printf_gap neoh5_H5Pget_virtual_printf_gap
+#define H5Pset_virtual_prefix neoh5_H5Pset_virtual_prefix
+#define H5Pget_virtual_prefix neoh5_H5Pget_virtual_prefix
 #define H5Pset_libver_bounds neoh5_H5Pset_libver_bounds
 #define H5Pset_link_creation_order neoh5_H5Pset_link_creation_order
 #define H5Pset_link_phase_change neoh5_H5Pset_link_phase_change
@@ -1183,6 +1195,19 @@ NH5API herr_t H5Pget_obj_track_times(hid_t plist_id, hbool_t* track_times);
 NH5API herr_t H5Pset_copy_object(hid_t plist_id, unsigned crt_intmd);
 NH5API herr_t H5Pget_copy_object(hid_t plist_id, unsigned* crt_intmd);
 NH5API herr_t H5Pset_layout(hid_t plist_id, H5D_layout_t layout);
+typedef enum { H5D_VDS_ERROR = -1, H5D_VDS_FIRST_MISSING = 0, H5D_VDS_LAST_AVAILABLE = 1 } H5D_vds_view_t;
+NH5API herr_t H5Pset_virtual(hid_t dcpl_id, hid_t vspace_id, const char* src_file_name, const char* src_dset_name, hid_t src_space_id);
+NH5API herr_t H5Pget_virtual_count(hid_t dcpl_id, size_t* count);
+NH5API hid_t H5Pget_virtual_vspace(hid_t dcpl_id, size_t index);
+NH5API hid_t H5Pget_virtual_srcspace(hid_t dcpl_id, size_t index);
+NH5API ssize_t H5Pget_virtual_filename(hid_t dcpl_id, size_t index, char* name, size_t size);
+NH5API ssize_t H5Pget_virtual_dsetname(hid_t dcpl_id, size_t index, char* name, size_t size);
+NH5API herr_t H5Pset_virtual_view(hid_t dapl_id, H5D_vds_view_t view);
+NH5API herr_t H5Pget_virtual_view(hid_t dapl_id, H5D_vds_view_t* view);
+NH5API herr_t H5Pset_virtual_printf_gap(hid_t dapl_id, hsize_t gap_size);
+NH5API herr_t H5Pget_virtual_printf_gap(hid_t dapl_id, hsize_t* gap_size);
+NH5API herr_t H5Pset_virtual_prefix(hid_t dapl_id, const char* prefix);
+NH5API ssize_t H5Pget_virtual_prefix(hid_t dapl_id, char* prefix, size_t size);
 NH5API H5D_layout_t H5Pget_layout(hid_t plist_id);
 NH5API herr_t H5Pset_chunk(hid_t plist_id, int ndims, const hsize_t dim[]);
 NH5API int H5Pget_chunk(hid_t plist_id, int max_ndims, hsize_t dim[]);

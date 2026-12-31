@@ -43,6 +43,26 @@ struct Error : std::runtime_error {
 };
 [[noreturn]] void fail(const char* fmt, ...);
 
+/* links and virtual datasets followed through nested calls: more are a loop */
+struct LoopError : Error {
+    LoopError() : Error("too many soft or external link hops, or nested virtual datasets") {}
+};
+struct Hops {
+    static int& depth() {
+        static thread_local int d = 0;
+        return d;
+    }
+    Hops() {
+        if (depth() >= 32) {
+            throw LoopError();
+        }
+        depth()++;
+    }
+    ~Hops() {
+        depth()--;
+    }
+};
+
 /* ---------------------------------------------------------------- bytes */
 u32 lookup3(const void* data, size_t len, u32 init = 0);   // Jenkins hashlittle
 u32 fletcher32(const u8* data, size_t len);
@@ -280,7 +300,7 @@ bool convertible(const Type& a, const Type& b);
 void reclaim(const Type& t, u8* buf, size_t n);     // free vlen memory
 
 /* ---------------------------------------------------------------- shapes */
-enum { SEL_NONE = 0, SEL_ALL = 1, SEL_HYPER = 2, SEL_POINTS = 3 };
+enum { SEL_NONE = 0, SEL_ALL = 1, SEL_HYPER = 2, SEL_POINTS = 3, SEL_RUNS = 4 };   // the last: internal
 enum { OP_SET = 0, OP_OR = 1, OP_AND = 2, OP_XOR = 3, OP_NOTB = 4, OP_NOTA = 5,
        OP_APPEND = 6, OP_PREPEND = 7
      };
@@ -296,6 +316,7 @@ struct Shape {
     int sel = SEL_ALL;
     std::vector<Slab> slabs;
     std::vector<u64> pts;        // npts*rank
+    std::vector<u64> lens;       // SEL_RUNS: elements along the last dim from each point
     std::vector<i64> offset;     // H5Soffset_simple
     int rank() const {
         return (int)dims.size();
@@ -321,6 +342,9 @@ struct Shape {
 };
 Bytes encodeShape(const Shape& s, int sl = 8);
 Shape decodeShape(const Bytes& raw, int sl = 8);
+std::vector<u64> hyperBlocks(const Shape& s);             // first and last corner of each block
+Bytes encodeSel(const Shape& s, bool regular = false);    // regular: a hyperslab as start, stride, count, block
+void decodeSel(Rd& r, Shape& s, bool anyrank = false);    // anyrank: the rank comes from the selection
 
 /* ---------------------------------------------------------------- nodes */
 enum { M_NIL = 0, M_SPACE = 1, M_LINFO = 2, M_DTYPE = 3, M_FILLOLD = 4, M_FILL = 5,
@@ -384,6 +408,9 @@ typedef std::shared_ptr<Node> NodeP;
 
 /* generic on-disk structures shared by groups and chunk indices */
 void bt2Iterate(File* f, u64 hdr, const std::function<void(const u8*, size_t)>& cb);
+/* what a shared header message stands for: one in the shared message heap or in another object */
+Bytes sharedMsg(File* f, u16 type, const Bytes& raw);
+Bytes sharedGet(File* f, u16 type, const u8* id, size_t idlen);
 Bytes fheapGet(File* f, u64 hdr, const u8* id, size_t idlen);
 size_t fheapIdLen(File* f, u64 hdr);
 Bytes encodeLink(const Link& l);
@@ -420,6 +447,7 @@ struct Chunk {
 };
 
 struct Store {
+    u32 vidx = 0;               // virtual: the mappings' index in the heap collection at addr
     int cls = 1;                // 0 compact, 1 contiguous, 2 chunked, 3 virtual
     int ver = 3;
     u64 addr = UNDEF, size = 0;
@@ -433,6 +461,16 @@ struct Store {
     u8 iparam[6] = {0, 0, 0, 0, 0, 0};
     u32 bt2node = 0;
 };
+
+/* one mapping of a virtual dataset: the elements that src selects in a source dataset are those
+ * that dst selects in the virtual one, in order */
+struct VMap {
+    std::string file, dset;     // "." is the virtual dataset's own file
+    Shape src, dst;
+    u64 slices = UNDEF;         // of an unlimited selection: those that exist, along ...
+    int sdim = -1, ddim = -1;   // ... these dimensions
+};
+struct VSource;                 // an open source dataset
 
 struct Dataset {
     NodeP node;
@@ -448,6 +486,12 @@ struct Dataset {
     bool loaded = false, idirty = false;
     std::map<std::vector<u64>, Chunk> chunks;
     std::mutex mtx;
+    /* virtual datasets (virtual.cpp) */
+    std::vector<VMap> vmaps, vuse;      // as stored, and with unlimited ones resolved
+    int vview = 1;                      // 0: up to the first missing source, 1: to the last available
+    u64 vgap = 0;                       // missing sources to skip when looking for further ones
+    std::string vprefix;                // directories to look for sources in
+    std::map<std::string, std::shared_ptr<VSource> > vopen;
     explicit Dataset(const NodeP& n);
     void load();                // parse messages
     void loadChunks();
@@ -457,21 +501,28 @@ struct Dataset {
     void flush();               // write back chunk index / messages
     u64 storageSize();
     u64 chunkBytes() const;
+    void loadVirtual();
+    void refreshVirtual();      // the extent, which can follow that of the sources
+    std::shared_ptr<VSource> source(const VMap& m);            // null: missing
+    void virtualIO(const Type& mt, const Shape& fsel, const Shape& msel, u8* buf, bool wr);
     u32 chunkMask(const std::vector<u64>& sc, const Chunk& c) const;   // the filters a chunk did not go through
     void filterEdges();         // give up storing partial edge chunks unfiltered, before a change
 };
 typedef std::shared_ptr<Dataset> DatasetP;
 
 struct DCreate {               // dataset creation options
-    int layout = -1;            // -1 auto, 0 compact, 1 contiguous, 2 chunked
+    int layout = -1;            // -1 auto, 0 compact, 1 contiguous, 2 chunked, 3 virtual
     std::vector<u64> chunk;
     std::vector<Filter> filters;
     Bytes fill;                 // memory-type fill (converted on create)
     TypeP filltype;
     int alloct = 0, fillt = 2;
     bool track_times = false;
+    std::vector<VMap> vmaps;    // the mappings of a virtual dataset (layout 3)
     bool rawfilters = false;    // the filters' parameters are complete (a copy of a dataset)
 };
+Bytes encodeVirtual(File* f, const std::vector<VMap>& v, const Shape& sp);
+DatasetP datasetOf(File* f, const NodeP& n);              // opened once per file
 DatasetP createDataset(File* f, const TypeP& mtype, const Shape& sp, const DCreate& opt, NodeP& out);
 
 /* filters */
@@ -512,6 +563,7 @@ struct File : std::enable_shared_from_this<File> {
     bool sbdirty = false;
     u64 eofSaved = UNDEF;         // end-of-file last written to the superblock
     u64 userblock = 0;
+    std::vector<std::pair<u32, u64> > shared;             // shared message table: (message types, heap)
 
     std::map<u64, NodeP> nodes;              // open/parsed object headers
     std::map<u64, std::shared_ptr<Dataset> > dsets;   // opened datasets (owns chunk indices)
@@ -553,6 +605,8 @@ typedef std::shared_ptr<File> FileP;
 
 bool isHDF5(const std::string& p);
 FileP openFile(const std::string& path, bool rw);         // or the one already open
+/* a file named in f, looked for in the directories of prefix, then that of f; null: not found */
+FileP findLinked(File* f, const std::string& name, const std::string& prefix);
 
 /* path walk: resolve a '/'-separated path from a node. An external link leads into another file:
  * the result's f says which, and the result keeps that file open */

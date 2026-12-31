@@ -31,6 +31,13 @@ u64 Shape::nselected() const {
             return npoints();
         case SEL_POINTS:
             return pts.size() / (dims.empty() ? 1 : dims.size());
+        case SEL_RUNS: {
+            u64 n = 0;
+            for (size_t i = 0; i < lens.size(); i++) {
+                n += lens[i];
+            }
+            return n;
+        }
         default:
             break;
     }
@@ -40,6 +47,9 @@ u64 Shape::nselected() const {
     if (singleSlab(*this)) {
         u64 n = 1;
         for (size_t i = 0; i < dims.size(); i++) {
+            if (slabs[0].count[i] == UNDEF || slabs[0].block[i] == UNDEF) {
+                return UNDEF;
+            }
             n *= slabs[0].count[i] * slabs[0].block[i];
         }
         return n;
@@ -258,6 +268,12 @@ void Shape::rows(const std::function<void(const u64*, u64)>& cb0) const {
         }
         return;
     }
+    if (sel == SEL_RUNS) {
+        for (size_t i = 0; i < lens.size(); i++) {
+            cb(&pts[i * r], lens[i]);
+        }
+        return;
+    }
     if (singleSlab(*this)) {
         const Slab& s = slabs[0];
         std::vector<u64> ci(r, 0), bi(r, 0);   // count / block index per dim
@@ -348,6 +364,264 @@ Bytes encodeShape(const Shape& s, int sl) {
             }
     }
     return w.b;
+}
+
+/* ---------------------------------------------------------------- stored selections */
+enum { SELW_NONE = 0, SELW_POINTS = 1, SELW_HYPER = 2, SELW_ALL = 3 };
+
+/* the corners (first, last) of a hyperslab's blocks */
+std::vector<u64> hyperBlocks(const Shape& s) {
+    std::vector<u64> out;
+    int r = s.rank();
+    if (s.sel == SEL_HYPER && s.slabs.size() == 1) {
+        const Slab& sl = s.slabs[0];
+        std::vector<u64> ci(r, 0);
+        for (int i = 0; i < r; i++)
+            if (!sl.count[i]) {
+                return out;
+            }
+        for (;;) {
+            for (int i = 0; i < r; i++) {
+                out.push_back(sl.start[i] + ci[i] * sl.stride[i]);
+            }
+            for (int i = 0; i < r; i++) {
+                out.push_back(sl.start[i] + ci[i] * sl.stride[i] + sl.block[i] - 1);
+            }
+            int d = r - 1;
+            for (; d >= 0; d--) {
+                if (++ci[d] < sl.count[d]) {
+                    break;
+                }
+                ci[d] = 0;
+            }
+            if (d < 0) {
+                break;
+            }
+        }
+        return out;
+    }
+    if (s.sel == SEL_ALL) {
+        for (int i = 0; i < r; i++) {
+            out.push_back(0);
+        }
+        for (int i = 0; i < r; i++) {
+            out.push_back(s.dims[i] - 1);
+        }
+        return out;
+    }
+    s.rows([&](const u64 * c, u64 l) {
+        for (int i = 0; i < r; i++) {
+            out.push_back(c[i]);
+        }
+        for (int i = 0; i < r; i++) {
+            out.push_back(c[i] + (i == r - 1 ? l - 1 : 0));
+        }
+    });
+    return out;
+}
+
+Bytes encodeSel(const Shape& s, bool regular) {
+    Wr w;
+    if (s.sel == SEL_ALL || s.sel == SEL_NONE) {
+        w.u4(s.sel == SEL_ALL ? SELW_ALL : SELW_NONE);
+        w.u4(1);
+        w.u4(0);
+        w.u4(0);
+        return w.b;
+    }
+    int r = s.rank();
+    if (s.sel == SEL_POINTS) {
+        size_t np = s.pts.size() / r;
+        w.u4(SELW_POINTS);
+        w.u4(1);
+        w.u4(0);
+        w.u4(8 + np * r * 4);
+        w.u4(r);
+        w.u4(np);
+        for (size_t i = 0; i < s.pts.size(); i++) {
+            w.u4(s.pts[i]);
+        }
+        return w.b;
+    }
+    if (regular && s.slabs.size() == 1) {      // version 2: 64-bit, and may be unlimited
+        const Slab& sl = s.slabs[0];
+        w.u4(SELW_HYPER);
+        w.u4(2);
+        w.u1(1);
+        w.u4(4 + 32 * r);
+        w.u4(r);
+        for (int d = 0; d < r; d++) {
+            w.u8_(sl.start[d]);
+            w.u8_(sl.stride[d]);
+            w.u8_(sl.count[d]);
+            w.u8_(sl.block[d]);
+        }
+        return w.b;
+    }
+    std::vector<u64> b = hyperBlocks(s);
+    for (size_t i = 0; i < b.size(); i++)
+        if (b[i] >> 32) {
+            fail("this selection has coordinates that do not fit its stored form");
+        }
+    size_t nb = b.size() / (2 * r);
+    w.u4(SELW_HYPER);
+    w.u4(1);
+    w.u4(0);
+    w.u4(8 + nb * r * 8);
+    w.u4(r);
+    w.u4(nb);
+    for (size_t i = 0; i < b.size(); i++) {
+        w.u4(b[i]);
+    }
+    return w.b;
+}
+/* separate blocks that form a regular pattern as one hyperslab */
+static void regularize(Shape& s) {
+    const size_t n = s.slabs.size();
+    const int r = s.rank();
+    if (n < 2) {
+        return;
+    }
+    Slab p = s.slabs[0];
+    u64 all = 1;
+    for (int d = 0; d < r; d++) {
+        std::vector<u64> at(n);
+        for (size_t i = 0; i < n; i++) {
+            at[i] = s.slabs[i].start[d];
+            if (s.slabs[i].block[d] != p.block[d]) {
+                return;
+            }
+        }
+        std::sort(at.begin(), at.end());
+        at.erase(std::unique(at.begin(), at.end()), at.end());
+        p.start[d] = at[0];
+        p.count[d] = at.size();
+        p.stride[d] = at.size() > 1 ? at[1] - at[0] : 1;
+        for (size_t i = 1; i < at.size(); i++)
+            if (at[i] - at[i - 1] != p.stride[d]) {
+                return;
+            }
+        if (at.size() > 1 && p.stride[d] < p.block[d]) {
+            return;
+        }
+        all *= at.size();
+        if (all > n) {
+            return;
+        }
+    }
+    std::vector<std::vector<u64> > seen(n);
+    for (size_t i = 0; i < n; i++) {
+        seen[i] = s.slabs[i].start;
+    }
+    std::sort(seen.begin(), seen.end());
+    if (all != n || std::unique(seen.begin(), seen.end()) != seen.end()) {
+        return;
+    }
+    s.slabs.assign(1, p);
+}
+
+void decodeSel(Rd& r, Shape& s, bool anyrank) {
+    u32 type = r.u4(), ver = r.u4();
+    int rank = s.rank();
+    if (type == SELW_ALL) {
+        s.selectAll();
+        r.skip(std::min<size_t>(8, r.left()));
+        return;
+    }
+    if (type == SELW_NONE) {
+        s.selectNone();
+        r.skip(std::min<size_t>(8, r.left()));
+        return;
+    }
+    if (type != SELW_POINTS && type != SELW_HYPER) {
+        fail("unknown kind of selection");
+    }
+    int enc = 4;
+    u8 flags = 0;
+    if (ver >= 3) {
+        flags = r.u1();
+        enc = r.u1();
+        if (type == SELW_POINTS) {
+            enc = flags;    // points v2: first byte is enc size
+        }
+    } else if (ver == 2) {
+        if (type == SELW_POINTS) {
+            enc = r.u1();
+        } else {
+            flags = r.u1();
+            r.u4();
+        }
+    } else {
+        r.u4();
+        r.u4();
+    }
+    if (enc < 1 || enc > 8) {
+        fail("bad size of the numbers in a selection");
+    }
+    u32 rk = r.u4();
+    if (anyrank && rk && rk <= 32) {
+        rank = (int)rk;
+        s.cls = 2;
+        s.dims.assign(rank, 0);
+    }
+    if (rk != (u32)rank) {
+        fail("the rank of a selection does not match its dataspace");
+    }
+    if (type == SELW_POINTS) {
+        u64 np = r.u(ver >= 2 ? enc : 4);
+        s.pts.clear();
+        for (u64 i = 0; i < np * rank; i++) {
+            s.pts.push_back(r.u(ver >= 2 ? enc : 4));
+        }
+        s.sel = SEL_POINTS;
+        s.slabs.clear();
+        return;
+    }
+    if (ver >= 2 && (flags & 1)) {      // regular hyperslab
+        int e = ver == 2 ? 8 : enc;
+        const u64 ones = UNDEF >> (64 - 8 * e);         // in a count or block: unlimited
+        Slab sl;
+        sl.op = OP_SET;
+        for (int d = 0; d < rank; d++) {
+            sl.start.push_back(r.u(e));
+            sl.stride.push_back(r.u(e));
+            sl.count.push_back(r.u(e));
+            sl.block.push_back(r.u(e));
+            for (u64* v : {&sl.count.back(), &sl.block.back()}) {
+                *v = *v == ones ? UNDEF : *v;
+            }
+            if (!sl.stride.back()) {
+                fail("a selection with a stride of zero");
+            }
+        }
+        s.sel = SEL_HYPER;
+        s.slabs.assign(1, sl);
+        return;
+    }
+    int e = ver == 1 ? 4 : (ver == 2 ? 8 : enc);
+    u64 nb = r.u(e);
+    s.slabs.clear();
+    s.sel = SEL_NONE;
+    for (u64 i = 0; i < nb; i++) {
+        Slab sl;
+        sl.op = s.slabs.empty() ? OP_SET : OP_OR;
+        std::vector<u64> a(rank), b(rank);
+        for (int d = 0; d < rank; d++) {
+            a[d] = r.u(e);
+        }
+        for (int d = 0; d < rank; d++) {
+            b[d] = r.u(e);
+        }
+        for (int d = 0; d < rank; d++) {
+            sl.start.push_back(a[d]);
+            sl.stride.push_back(1);
+            sl.count.push_back(1);
+            sl.block.push_back(b[d] - a[d] + 1);
+        }
+        s.slabs.push_back(sl);
+        s.sel = SEL_HYPER;
+    }
+    regularize(s);
 }
 
 } // namespace nh5

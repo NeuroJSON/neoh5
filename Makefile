@@ -10,7 +10,7 @@ CXXFLAGS += -std=c++11 $(OPT) -fPIC -fvisibility=hidden -Wall -Wextra -Iinclude 
 CFLAGS   += $(OPT) -fPIC -fvisibility=hidden -DNO_LZMA -DNO_LZ4 -DNO_BLOSC2 -DNO_ZSTD -Isrc/zmat
 LIBS      = -lpthread
 
-SRC  = src/file.cpp src/dtype.cpp src/space.cpp src/group.cpp src/filters.cpp src/dataset.cpp src/capi.cpp src/h5api.cpp
+SRC  = src/file.cpp src/dtype.cpp src/space.cpp src/group.cpp src/filters.cpp src/dataset.cpp src/virtual.cpp src/capi.cpp src/h5api.cpp
 CSRC = src/zmat/zmatlib.c
 ifeq ($(MINIZ),1)
   CXXFLAGS += -DNO_ZLIB

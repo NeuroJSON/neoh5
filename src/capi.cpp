@@ -71,6 +71,10 @@ int release(nh5_t id) {
         dead = it->second;
         g_tab.erase(it);
     }
+    // the sources of a virtual dataset stay open for as long as handles to it do
+    if (dead.ds && !dead.ds->vopen.empty() && dead.ds.use_count() == 2) {      // this one and the file's
+        dead.ds->vopen.clear();
+    }
     // a file handle going away flushes even if objects keep it alive (weak close)
     if (dead.kind == NH5_FILE && dead.file && dead.file->rw) {
         dead.file->flush();
@@ -339,6 +343,7 @@ nh5_t openNode(const FileP& from, const NodeP& n, const std::string& path) {
             return newId(NH5_GROUP, e);
         case N_DATASET:
             e.ds = datasetOf(f.get(), n);
+            e.ds->refreshVirtual();
             return newId(NH5_DATASET, e);
         case N_TYPE: {
             Msg* m = n->find(M_DTYPE);
@@ -931,6 +936,72 @@ int nh5_resize(nh5_t h, const uint64_t* dims) {
     e->ds->extend(nd);
     return 0;
     NH5_CATCH("nh5_resize", -1)
+}
+
+nh5_t nh5_create_virtual(nh5_t loc, const char* path, nh5_t type, int rank, const uint64_t* dims, const uint64_t* maxdims,
+                         const void* fill, int nsources, const nh5_vsource* src) {
+    NH5_TRY
+    File* f;
+    NodeP n;
+    locOf(loc, f, n);
+    TypeP t = typeOf(type);
+    DCreate opt;
+    opt.layout = 3;
+    if (fill) {
+        opt.fill.assign((const u8*)fill, (const u8*)fill + t->size);
+        opt.filltype = t;
+    }
+    Shape sp;
+    sp.cls = rank ? 2 : 1;
+    for (int i = 0; i < rank; i++) {
+        sp.dims.push_back(dims[i]);
+        sp.maxdims.push_back(maxdims ? maxdims[i] : dims[i]);
+    }
+    auto select = [](Shape & s, const uint64_t* start, const uint64_t* count, const uint64_t* stride) {
+        if (!start && !count) {
+            return;
+        }
+        Slab b;
+        b.op = OP_SET;
+        for (int i = 0; i < s.rank(); i++) {
+            b.start.push_back(start ? start[i] : 0);
+            b.count.push_back(count ? count[i] : (s.dims[i] > b.start[i] ? s.dims[i] - b.start[i] : 0));
+            b.stride.push_back(stride ? stride[i] : 1);
+            b.block.push_back(1);
+            if (!b.stride[i]) {
+                fail("a stride cannot be zero");
+            }
+        }
+        s.sel = SEL_HYPER;
+        s.slabs.assign(1, b);
+    };
+    for (int i = 0; i < nsources; i++) {
+        const nh5_vsource& v = src[i];
+        VMap m;
+        m.file = v.file ? v.file : ".";
+        m.dset = v.dataset;
+        m.dst = sp;
+        select(m.dst, v.start, v.count, v.stride);
+        m.src.cls = v.src_rank ? 2 : 1;
+        m.src.dims.assign(v.src_dims, v.src_dims + v.src_rank);
+        select(m.src, v.src_start, v.src_count, v.src_stride);
+        opt.vmaps.push_back(m);
+    }
+    std::string leaf;
+    NodeP parent;
+    mkgroups(f, n, path, true, leaf, parent);
+    Link l;
+    if (findLink(*parent, leaf, l)) {
+        fail("'%s' already exists", path);
+    }
+    NodeP dn;
+    createDataset(f, t, sp, opt, dn);
+    l = Link();
+    l.name = leaf;
+    l.addr = dn->addr;
+    addLink(*parent, l);
+    return openNode(f->shared_from_this(), dn, path);
+    NH5_CATCH("nh5_create_virtual", -1)
 }
 
 int nh5_layout(nh5_t h, uint64_t* chunk) {

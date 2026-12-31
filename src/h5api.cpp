@@ -841,7 +841,7 @@ hid_t H5Dcreate_anon(hid_t loc, hid_t tid, hid_t sid, hid_t dcpl, hid_t) {
     return newDataset(loc, nullptr, tid, sid, H5P_DEFAULT, dcpl);
     H5_END(-1)
 }
-hid_t H5Dopen2(hid_t loc, const char* name, hid_t) {
+hid_t H5Dopen2(hid_t loc, const char* name, hid_t dapl) {
     H5_TRY
     File* f;
     Ent* e;
@@ -849,7 +849,16 @@ hid_t H5Dopen2(hid_t loc, const char* name, hid_t) {
     if (n->kind() != N_DATASET) {
         fail("'%s' is not a dataset", name);
     }
-    return openNode(e->file, n, joinPath(e->path, name));
+    const hid_t id = openNode(e->file, n, joinPath(e->path, name));
+    Dataset& d = *ent(id, NH5_DATASET)->ds;
+    if (dapl != H5P_DEFAULT && d.st.cls == H5D_VIRTUAL) {
+        const PList& p = plOf(dapl);
+        d.vview = p.vview;
+        d.vgap = p.vgap;
+        d.vprefix = p.vprefix;
+        d.refreshVirtual();
+    }
+    return id;
     H5_END(-1)
 }
 hid_t H5Dopen1(hid_t loc, const char* name) {
@@ -936,6 +945,7 @@ hid_t H5Dget_create_plist(hid_t did) {
     p.dc.layout = d.st.cls;
     p.chunk = d.st.cdims;
     p.dc.filters = d.filters;
+    p.dc.vmaps = d.vmaps;
     p.dc.alloct = d.alloct;
     p.dc.fillt = d.fillt;
     if (d.fillset) {
@@ -948,7 +958,11 @@ hid_t H5Dget_create_plist(hid_t did) {
 hid_t H5Dget_access_plist(hid_t did) {
     H5_TRY
     ent(did, NH5_DATASET);
-    return newPL(6);
+    PList p;
+    p.vview = ent(did)->ds->vview;
+    p.vgap = ent(did)->ds->vgap;
+    p.vprefix = ent(did)->ds->vprefix;
+    return newPL(6, &p);
     H5_END(-1)
 }
 hsize_t H5Dget_storage_size(hid_t did) {
@@ -1514,55 +1528,6 @@ herr_t H5Sget_select_bounds(hid_t sid, hsize_t start[], hsize_t end[]) {
     }
     return 0;
     H5_END(-1)
-}
-static std::vector<u64> hyperBlocks(Shape& s) {
-    std::vector<u64> out;
-    int r = s.rank();
-    if (s.sel == SEL_HYPER && s.slabs.size() == 1) {
-        const Slab& sl = s.slabs[0];
-        std::vector<u64> ci(r, 0);
-        for (int i = 0; i < r; i++)
-            if (!sl.count[i]) {
-                return out;
-            }
-        for (;;) {
-            for (int i = 0; i < r; i++) {
-                out.push_back(sl.start[i] + ci[i] * sl.stride[i]);
-            }
-            for (int i = 0; i < r; i++) {
-                out.push_back(sl.start[i] + ci[i] * sl.stride[i] + sl.block[i] - 1);
-            }
-            int d = r - 1;
-            for (; d >= 0; d--) {
-                if (++ci[d] < sl.count[d]) {
-                    break;
-                }
-                ci[d] = 0;
-            }
-            if (d < 0) {
-                break;
-            }
-        }
-        return out;
-    }
-    if (s.sel == SEL_ALL) {
-        for (int i = 0; i < r; i++) {
-            out.push_back(0);
-        }
-        for (int i = 0; i < r; i++) {
-            out.push_back(s.dims[i] - 1);
-        }
-        return out;
-    }
-    s.rows([&](const u64 * c, u64 l) {
-        for (int i = 0; i < r; i++) {
-            out.push_back(c[i]);
-        }
-        for (int i = 0; i < r; i++) {
-            out.push_back(c[i] + (i == r - 1 ? l - 1 : 0));
-        }
-    });
-    return out;
 }
 hssize_t H5Sget_select_hyper_nblocks(hid_t sid) {
     H5_TRY
@@ -3254,6 +3219,7 @@ static NodeP copyNode(File* sf, NodeP src, File* df, unsigned flags, std::map<u6
             opt.chunk = d->st.cdims;
             opt.filters = d->filters;
             opt.rawfilters = true;
+            opt.vmaps = d->vmaps;
             if (d->fillset && !d->fill.empty()) {
                 opt.fill = d->fill;
                 opt.filltype = d->ftype;
@@ -3272,7 +3238,7 @@ static NodeP copyNode(File* sf, NodeP src, File* df, unsigned flags, std::map<u6
             NodeP dn;
             DatasetP nd = createDataset(df, mt, d->space, opt, dn);
             done[src->addr] = dn->addr;
-            if (d->space.npoints()) {
+            if (d->space.npoints() && d->st.cls != 3) {      // a virtual dataset stays one
                 if (d->st.cls == 2 && !ft->hasvlen()) {      // raw chunk copy
                     d->loadChunks();
                     for (auto c = d->chunks.begin(); c != d->chunks.end(); ++c) {
@@ -4051,9 +4017,6 @@ herr_t H5Pget_copy_object(hid_t id, unsigned* f) {
 }
 herr_t H5Pset_layout(hid_t id, H5D_layout_t l) {
     H5_TRY
-    if (l == H5D_VIRTUAL) {
-        fail("virtual datasets are not supported");
-    }
     plMut(id).dc.layout = l;
     return 0;
     H5_END(-1)
@@ -4063,6 +4026,109 @@ H5D_layout_t H5Pget_layout(hid_t id) {
     int l = plOf(id).dc.layout;
     return l < 0 ? H5D_CONTIGUOUS : (H5D_layout_t)l;
     H5_END(H5D_LAYOUT_ERROR)
+}
+herr_t H5Pset_virtual(hid_t id, hid_t vspace, const char* file, const char* dset, hid_t sspace) {
+    H5_TRY
+    PList& p = plMut(id);
+    if (!file || !*file || !dset || !*dset) {
+        fail("a virtual mapping needs the names of a file and a dataset");
+    }
+    VMap m;
+    m.file = file;
+    m.dset = dset;
+    m.dst = space(vspace);
+    m.src = space(sspace);
+    p.dc.layout = H5D_VIRTUAL;
+    p.dc.vmaps.push_back(m);
+    return 0;
+    H5_END(-1)
+}
+static const VMap& vmapOf(hid_t id, size_t i) {
+    const PList& p = plOf(id);
+    if (i >= p.dc.vmaps.size()) {
+        fail("there is no virtual mapping %zu", i);
+    }
+    return p.dc.vmaps[i];
+}
+herr_t H5Pget_virtual_count(hid_t id, size_t* n) {
+    H5_TRY
+    *n = plOf(id).dc.vmaps.size();
+    return 0;
+    H5_END(-1)
+}
+hid_t H5Pget_virtual_vspace(hid_t id, size_t i) {
+    H5_TRY
+    return newSpace(vmapOf(id, i).dst);
+    H5_END(-1)
+}
+hid_t H5Pget_virtual_srcspace(hid_t id, size_t i) {
+    H5_TRY
+    Shape s = vmapOf(id, i).src;
+    bool stored = false;                      // the file does not keep the source's extent: the smallest one
+    for (int d = 0; d < s.rank(); d++) {
+        stored |= s.dims[d] != 0;
+    }
+    if (!stored && s.sel == SEL_HYPER) {
+        for (const Slab& b : s.slabs) {
+            for (int d = 0; d < s.rank(); d++) {
+                const bool open = b.count[d] == H5S_UNLIMITED || b.block[d] == H5S_UNLIMITED;
+                s.dims[d] = std::max<u64>(s.dims[d], b.start[d] + (open ? 1 : (b.count[d] - 1) * b.stride[d] + b.block[d]));
+            }
+        }
+    }
+    if (s.maxdims.size() != s.dims.size()) {
+        s.maxdims = s.dims;
+    }
+    return newSpace(s);
+    H5_END(-1)
+}
+ssize_t H5Pget_virtual_filename(hid_t id, size_t i, char* name, size_t size) {
+    H5_TRY
+    return putName(vmapOf(id, i).file, name, size);
+    H5_END(-1)
+}
+ssize_t H5Pget_virtual_dsetname(hid_t id, size_t i, char* name, size_t size) {
+    H5_TRY
+    return putName(vmapOf(id, i).dset, name, size);
+    H5_END(-1)
+}
+herr_t H5Pset_virtual_view(hid_t id, H5D_vds_view_t v) {
+    H5_TRY
+    plMut(id).vview = v == H5D_VDS_FIRST_MISSING ? 0 : 1;
+    return 0;
+    H5_END(-1)
+}
+herr_t H5Pget_virtual_view(hid_t id, H5D_vds_view_t* v) {
+    H5_TRY
+    *v = plOf(id).vview ? H5D_VDS_LAST_AVAILABLE : H5D_VDS_FIRST_MISSING;
+    return 0;
+    H5_END(-1)
+}
+herr_t H5Pset_virtual_printf_gap(hid_t id, hsize_t gap) {
+    H5_TRY
+    if (gap == H5S_UNLIMITED) {
+        fail("the gap must be limited");
+    }
+    plMut(id).vgap = gap;
+    return 0;
+    H5_END(-1)
+}
+herr_t H5Pget_virtual_printf_gap(hid_t id, hsize_t* gap) {
+    H5_TRY
+    *gap = plOf(id).vgap;
+    return 0;
+    H5_END(-1)
+}
+herr_t H5Pset_virtual_prefix(hid_t id, const char* prefix) {
+    H5_TRY
+    plMut(id).vprefix = prefix ? prefix : "";
+    return 0;
+    H5_END(-1)
+}
+ssize_t H5Pget_virtual_prefix(hid_t id, char* prefix, size_t size) {
+    H5_TRY
+    return putName(plOf(id).vprefix, prefix, size);
+    H5_END(-1)
 }
 herr_t H5Pset_chunk(hid_t id, int nd, const hsize_t dim[]) {
     H5_TRY
@@ -4358,128 +4424,6 @@ int H5Pget_external_count(hid_t id) {
 }
 
 /* ================================================================ H5R */
-static Bytes serializeSel(const Shape& s) {
-    Wr w;
-    if (s.sel == SEL_ALL || s.sel == SEL_NONE) {
-        w.u4(s.sel == SEL_ALL ? H5S_SEL_ALL : H5S_SEL_NONE);
-        w.u4(1);
-        w.u4(0);
-        w.u4(0);
-        return w.b;
-    }
-    int r = s.rank();
-    if (s.sel == SEL_POINTS) {
-        size_t np = s.pts.size() / r;
-        w.u4(H5S_SEL_POINTS);
-        w.u4(1);
-        w.u4(0);
-        w.u4(8 + np * r * 4);
-        w.u4(r);
-        w.u4(np);
-        for (size_t i = 0; i < s.pts.size(); i++) {
-            w.u4(s.pts[i]);
-        }
-        return w.b;
-    }
-    Shape c = s;
-    std::vector<u64> b = hyperBlocks(c);
-    size_t nb = b.size() / (2 * r);
-    w.u4(H5S_SEL_HYPERSLABS);
-    w.u4(1);
-    w.u4(0);
-    w.u4(8 + nb * r * 8);
-    w.u4(r);
-    w.u4(nb);
-    for (size_t i = 0; i < b.size(); i++) {
-        w.u4(b[i]);
-    }
-    return w.b;
-}
-static void deserializeSel(Rd& r, Shape& s) {
-    u32 type = r.u4(), ver = r.u4();
-    int rank = s.rank();
-    if (type == H5S_SEL_ALL) {
-        s.selectAll();
-        return;
-    }
-    if (type == H5S_SEL_NONE) {
-        s.selectNone();
-        return;
-    }
-    int enc = 4;
-    u8 flags = 0;
-    if (ver >= 3) {
-        flags = r.u1();
-        enc = r.u1();
-        if (type == H5S_SEL_POINTS) {
-            enc = flags;    // points v2: first byte is enc size
-        }
-    } else if (ver == 2) {
-        if (type == H5S_SEL_POINTS) {
-            enc = r.u1();
-        } else {
-            flags = r.u1();
-            r.u4();
-        }
-    } else {
-        r.u4();
-        r.u4();
-    }
-    if (type == H5S_SEL_POINTS && ver == 2) {
-        // already consumed enc
-    }
-    int rk = r.u4();
-    if (rk != rank) {
-        fail("region reference rank mismatch");
-    }
-    if (type == H5S_SEL_POINTS) {
-        u64 np = r.u(ver >= 2 ? enc : 4);
-        s.pts.clear();
-        for (u64 i = 0; i < np * rank; i++) {
-            s.pts.push_back(r.u(ver >= 2 ? enc : 4));
-        }
-        s.sel = SEL_POINTS;
-        s.slabs.clear();
-        return;
-    }
-    if (ver >= 2 && (flags & 1)) {      // regular hyperslab
-        int e = ver == 2 ? 8 : enc;
-        Slab sl;
-        sl.op = OP_SET;
-        for (int d = 0; d < rank; d++) {
-            sl.start.push_back(r.u(e));
-            sl.stride.push_back(r.u(e));
-            sl.count.push_back(r.u(e));
-            sl.block.push_back(r.u(e));
-        }
-        s.sel = SEL_HYPER;
-        s.slabs.assign(1, sl);
-        return;
-    }
-    int e = ver == 1 ? 4 : (ver == 2 ? 8 : enc);
-    u64 nb = r.u(e);
-    s.slabs.clear();
-    s.sel = SEL_NONE;
-    for (u64 i = 0; i < nb; i++) {
-        Slab sl;
-        sl.op = s.slabs.empty() ? OP_SET : OP_OR;
-        std::vector<u64> a(rank), b(rank);
-        for (int d = 0; d < rank; d++) {
-            a[d] = r.u(e);
-        }
-        for (int d = 0; d < rank; d++) {
-            b[d] = r.u(e);
-        }
-        for (int d = 0; d < rank; d++) {
-            sl.start.push_back(a[d]);
-            sl.stride.push_back(1);
-            sl.count.push_back(1);
-            sl.block.push_back(b[d] - a[d] + 1);
-        }
-        s.slabs.push_back(sl);
-        s.sel = SEL_HYPER;
-    }
-}
 herr_t H5Rcreate(void* ref, hid_t loc, const char* name, H5R_type_t type, hid_t sid) {
     H5_TRY
     File* f;
@@ -4500,7 +4444,7 @@ herr_t H5Rcreate(void* ref, hid_t loc, const char* name, H5R_type_t type, hid_t 
     }
     Wr w;
     w.addr(n->addr);
-    Bytes s = serializeSel(space(sid));
+    Bytes s = encodeSel(space(sid));
     w.raw(s.data(), s.size());
     u64 col;
     u32 idx;
@@ -4558,7 +4502,7 @@ hid_t H5Rget_region(hid_t ds, H5R_type_t type, const void* ref) {
     DatasetP d = datasetOf(f, n);
     Shape s = extentOf(d->space);
     Rd r(sel.data(), sel.size());
-    deserializeSel(r, s);
+    decodeSel(r, s);
     return newSpace(s);
     H5_END(-1)
 }

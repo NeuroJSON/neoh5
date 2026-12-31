@@ -93,6 +93,19 @@ typedef struct {
     int scale;                  /* its decimal digits kept (floats) or bits, 0 as needed (integers) */
 } nh5_create_opts;
 
+/* a part of a virtual dataset and the elements of another dataset that it shows. A null start is
+ * all zeros, a null count goes to the end, a null stride is all ones. A count of UINT64_MAX is
+ * unlimited: the virtual dataset grows with the source, or with the number of sources if a name
+ * contains %b (0, 1, 2, ...) and the source's selection is limited */
+typedef struct {
+    const char* file;           /* relative to the virtual dataset's file; "." or NULL: the same file */
+    const char* dataset;
+    const uint64_t* start, * count, * stride;                       /* in the virtual dataset */
+    int src_rank;
+    const uint64_t* src_dims;   /* the source's extent */
+    const uint64_t* src_start, * src_count, * src_stride;           /* in the source */
+} nh5_vsource;
+
 typedef size_t (*nh5_filter_fn)(unsigned flags, size_t ncd, const unsigned* cd,
                                 size_t nbytes, size_t* bufsize, void** buf);
 
@@ -151,6 +164,8 @@ NH5API int nh5_read(nh5_t dset_or_attr, nh5_t memtype, const uint64_t* start, co
 NH5API int nh5_write(nh5_t dset, nh5_t memtype, const uint64_t* start, const uint64_t* count,
                      const uint64_t* stride, const void* buf);
 NH5API int nh5_resize(nh5_t dset, const uint64_t* dims);
+NH5API nh5_t nh5_create_virtual(nh5_t loc, const char* path, nh5_t type, int rank, const uint64_t* dims,
+                                const uint64_t* maxdims, const void* fill, int nsources, const nh5_vsource* src);
 NH5API int nh5_layout(nh5_t dset, uint64_t* chunk);    /* returns layout, fills chunk dims */
 NH5API int64_t nh5_storage_size(nh5_t dset);
 

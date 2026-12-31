@@ -56,6 +56,71 @@ static herr_t show_obj(hid_t o, const char* name, const H5O_info_t* info, void* 
     return 0;
 }
 
+/* a virtual dataset of three rows, from two datasets of this file and one that is missing */
+static void write_virtual(hid_t f) {
+    hsize_t dims[2] = {4, 6}, one[2] = {1, 6}, start[2] = {0, 0}, six = 6, two = 2, s1 = 1;
+    int row[6] = {1, 2, 3, 4, 5, 6}, fill = -5, i;
+    hid_t vs = H5Screate_simple(2, dims, NULL), ss = H5Screate_simple(1, &six, NULL), p = H5Pcreate(H5P_DATASET_CREATE), d;
+    const char* names[3] = {"row0", "row1", "norow"};
+    CK(H5Pset_fill_value(p, H5T_NATIVE_INT, &fill));
+    for (i = 0; i < 3; i++) {
+        if (i < 2) {
+            row[0] = 10 * i;
+            CK(d = H5Dcreate2(f, names[i], H5T_NATIVE_INT, ss, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT));
+            CK(H5Dwrite(d, H5T_NATIVE_INT, H5S_ALL, H5S_ALL, H5P_DEFAULT, row));
+            CK(H5Dclose(d));
+        }
+        start[0] = i;
+        CK(H5Sselect_hyperslab(vs, H5S_SELECT_SET, start, NULL, one, NULL));
+        CK(H5Pset_virtual(p, vs, ".", names[i], ss));
+    }
+    start[0] = 3;                               /* and two elements of the last row */
+    one[1] = 1;
+    {
+        hsize_t stride[2] = {1, 3}, count[2] = {1, 2}, scount = 2;
+        CK(H5Sselect_hyperslab(vs, H5S_SELECT_SET, start, stride, count, NULL));
+        CK(H5Sselect_hyperslab(ss, H5S_SELECT_SET, &s1, &two, &scount, NULL));
+    }
+    CK(H5Pset_virtual(p, vs, ".", "row0", ss));
+    CK(H5Sselect_all(vs));
+    CK(d = H5Dcreate2(f, "virtual", H5T_NATIVE_INT, vs, H5P_DEFAULT, p, H5P_DEFAULT));
+    CK(H5Dclose(d));
+    H5Pclose(p);
+    H5Sclose(vs);
+    H5Sclose(ss);
+}
+static void read_virtual(hid_t f) {
+    int v[4][6], i, j;
+    size_t n, k;
+    char name[32];
+    hsize_t start[2], stride[2], count[2], block[2];
+    hid_t d = H5Dopen2(f, "virtual", H5P_DEFAULT), p = H5Dget_create_plist(d), s;
+    CK(H5Dread(d, H5T_NATIVE_INT, H5S_ALL, H5S_ALL, H5P_DEFAULT, v));
+    for (i = 0; i < 4; i++) {
+        for (j = 0; j < 6; j++) {
+            printf(" %d", v[i][j]);
+        }
+        printf("\n");
+    }
+    CK(H5Pget_virtual_count(p, &n));
+    printf("virtual: layout %d, %d mappings, storage %d\n", (int)H5Pget_layout(p), (int)n, (int)H5Dget_storage_size(d));
+    for (k = 0; k < n; k++) {
+        CK(H5Pget_virtual_filename(p, k, name, sizeof(name)));
+        printf(" %s:", name);
+        CK(H5Pget_virtual_dsetname(p, k, name, sizeof(name)));
+        s = H5Pget_virtual_vspace(p, k);
+        CK(H5Sget_regular_hyperslab(s, start, stride, count, block));
+        printf("%s rows %d+%d columns %d+%dx%d of %d;", name, (int)start[0], (int)(count[0] * block[0]), (int)start[1], (int)count[1],
+               (int)block[1], (int)H5Sget_select_npoints(s));
+        H5Sclose(s);
+        s = H5Pget_virtual_srcspace(p, k);
+        printf(" source %d of rank %d\n", (int)H5Sget_select_npoints(s), H5Sget_simple_extent_ndims(s));
+        H5Sclose(s);
+    }
+    H5Pclose(p);
+    CK(H5Dclose(d));
+}
+
 static void do_write(const char* fn) {
     hid_t f = H5Fcreate(fn, H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
     CK(f);
@@ -163,6 +228,7 @@ static void do_write(const char* fn) {
     CK(H5Oset_comment(g, "a group comment"));
     H5Gclose(g);
     H5Pclose(lcpl);
+    write_virtual(f);
     CK(H5Fclose(f));
     printf("written\n");
 }
@@ -170,6 +236,7 @@ static void do_write(const char* fn) {
 static void do_read(const char* fn) {
     hid_t f = H5Fopen(fn, H5F_ACC_RDONLY, H5P_DEFAULT);
     CK(f);
+    read_virtual(f);
     hid_t d = H5Dopen2(f, "/grp/sub/matrix", H5P_DEFAULT);
     CK(d);
     hid_t sp = H5Dget_space(d);

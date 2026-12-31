@@ -516,8 +516,8 @@ TypeP decodeTypeMsg(const Bytes& raw, u8 msgflags, File* f) {
         if (v == 1) {
             r.skip(6);
         }
-        if (v >= 2 && st == 1) {
-            fail("shared-message-table datatypes are not supported");
+        if (v == 3 && st == 1) {
+            return decodeTypeMsg(sharedMsg(f, M_DTYPE, raw), 0, f);
         }
         u64 a = r.addr();
         NodeP n = f->node(a);

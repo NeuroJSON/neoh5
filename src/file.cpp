@@ -408,6 +408,25 @@ FileP File::open(const std::string& p, bool rw) {
                 f->gnodeK = k.u2();
                 f->gleafK = k.u2();
             }
+            if (Msg* m = x->find(M_SHMTAB)) {
+                Rd k(m->data.data(), m->data.size(), f->so, f->sl);
+                k.u1();
+                const u64 at = k.addr();
+                const size_t ni = k.u1(), len = 4 + ni * (14 + 2 * f->so) + 4;
+                Bytes tmp;
+                const u8* t = f->view(at, len, tmp);
+                if (memcmp(t, "SMTB", 4) || lookup3(t, len - 4) != getle(t + len - 4, 4)) {
+                    fail("bad shared message table");
+                }
+                Rd s(t + 4, len - 8, f->so, f->sl);
+                for (size_t i = 0; i < ni; i++) {
+                    s.skip(2);
+                    const u32 types = s.u2();
+                    s.skip(4 + 2 + 2 + 2);
+                    s.addr();
+                    f->shared.push_back(std::make_pair(types, s.addr()));
+                }
+            }
         }
     } else {
         fail("unsupported superblock version %d", f->sbver);
@@ -631,6 +650,10 @@ static void parseMsgs(Node& n, const u8* p, size_t len, std::vector<std::pair<u6
             u64 l = c.len();
             todo.push_back(std::make_pair(a, l));
         } else if (m.type != M_NIL) {
+            if ((m.flags & 2) && !(m.type == M_DTYPE && m.data.size() > 1 && m.data[1] != 1)) {
+                m.data = sharedMsg(n.f, m.type, m.data);          // a committed datatype stays a reference
+                m.flags &= ~2;
+            }
             n.msgs.push_back(m);
         }
     }

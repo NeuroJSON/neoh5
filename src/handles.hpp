@@ -34,6 +34,9 @@ struct PList {
     size_t core_inc = 1 << 20;
     bool core_backing = true;
     unsigned maxcompact = 8, mindense = 6;
+    int vview = 1;                    // virtual datasets: dataset access
+    u64 vgap = 0;
+    std::string vprefix;
 };
 
 struct AttrRef {
@@ -72,7 +75,6 @@ Ent& locOf(nh5_t loc, File*& f, NodeP& n);  // file/group/dataset/type handle ->
 /* f becomes the parent's file, another one after an external link */
 NodeP mkgroups(File*& f, NodeP from, const std::string& path, bool parents, std::string& leaf, NodeP& parent);
 nh5_t openNode(const FileP& f, const NodeP& n, const std::string& path);
-DatasetP datasetOf(File* f, const NodeP& n);
 std::string joinPath(const std::string& base, const std::string& rel);
 TypeP mtypeOfFile(const TypeP& ft);    // memory layout copy, never locked
 void setError(const char* where, const std::exception& e);

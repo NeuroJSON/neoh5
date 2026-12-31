@@ -47,7 +47,8 @@ def path(name):
 def h5dump_ok(p, *opts):
     if not shutil.which("h5dump"):
         return True
-    r = subprocess.run(["h5dump", *opts, p], capture_output=True)
+    env = {k: v for k, v in os.environ.items() if k != "LD_PRELOAD"}      # not a sanitizer's run time
+    r = subprocess.run(["h5dump", *opts, p], capture_output=True, timeout=60, env=env)
     if r.returncode:
         print(r.stderr.decode()[:1500])
     return r.returncode == 0
@@ -426,9 +427,190 @@ def longdouble():
         ok(all(np.array_equal(f[k][()], x) for k in kinds), "filtered chunks in every index of the newest format")
 
 
+def virtual():
+    print("== virtual datasets")
+    UNL = h5py.h5s.UNLIMITED
+    os.makedirs(path("vds"), exist_ok=True)
+
+    def vp(name):
+        return path("vds/" + name)
+
+    def both(q, name, what, dtype=None):
+        with h5py.File(q, "r") as h, neoh5.File(q) as f:
+            a, b = h[name][()], f[name][()]
+        ok(a.shape == b.shape and np.array_equal(a, b), what + ("" if a.shape == b.shape else " %s %s" % (a.shape, b.shape)))
+
+    src = {}
+    for i in range(4):
+        src[i] = rng.integers(0, 1000, (6, 8, 10)).astype("i4") + 10000 * (i + 1)
+        with h5py.File(vp("s%d.h5" % i), "w") as h:
+            h.create_dataset("d", data=src[i], chunks=(2, 5, 4), compression="gzip") if i % 2 else h.create_dataset("d", data=src[i])
+            h["e"] = src[i][0]
+
+    # many mappings of random kinds, then random reads
+    def rslab(n, k):        # k of n positions as (start, stride, count, block)
+        for _ in range(50):
+            b = int(rng.choice([v for v in range(1, k + 1) if k % v == 0]))
+            c = k // b
+            s = b + int(rng.integers(0, 3))
+            span = (c - 1) * s + b
+            if span <= n:
+                return int(rng.integers(0, n - span + 1)), s, c, b
+        return 0, k, 1, k
+
+    for libver in ("earliest", "latest"):
+        q, bad = vp("rand_%s.h5" % libver), 0
+        with h5py.File(q, "w", libver=libver) as h:
+            for t in range(12):
+                shape = (24, 9, 11)
+                dcpl = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
+                dcpl.set_fill_value(np.array(-7, "i4"))
+                for i in range(4):
+                    n = [int(rng.integers(1, 5)), int(rng.integers(1, 8)), int(rng.integers(1, 10))]
+                    d = [rslab(m, k) for m, k in zip((6, 9, 11), n)]
+                    d[0] = (d[0][0] + 6 * i,) + d[0][1:]
+                    s = [rslab(m, k) for m, k in zip((6, 8, 10), n)]
+                    vs, ss = h5py.h5s.create_simple(shape), h5py.h5s.create_simple((6, 8, 10))
+                    vs.select_hyperslab(*[tuple(x[j] for x in d) for j in (0, 2, 1, 3)])
+                    ss.select_hyperslab(*[tuple(x[j] for x in s) for j in (0, 2, 1, 3)])
+                    if t % 4 == 3 and i == 1:                          # not a regular pattern
+                        vs.select_hyperslab((23, 8, 10), (1, 1, 1), op=h5py.h5s.SELECT_OR)
+                        ss.select_hyperslab((5, 7, 9), (1, 1, 1), op=h5py.h5s.SELECT_OR)
+                        if vs.get_select_npoints() != ss.get_select_npoints():
+                            continue
+                    dcpl.set_virtual(vs, b"s%d.h5" % i, b"d", ss)
+                h5py.h5d.create(h.id, b"v%d" % t, h5py.h5t.NATIVE_INT32, h5py.h5s.create_simple(shape), dcpl)
+        with h5py.File(q, "r") as h, neoh5.File(q) as f:
+            for t in range(12):
+                a, d = h["v%d" % t][()], f["v%d" % t]
+                bad += not np.array_equal(a, d[()])
+                for _ in range(12):
+                    k = tuple(slice(int(rng.integers(0, n)), n, int(rng.integers(1, 4))) if rng.random() < .7 else int(rng.integers(0, n))
+                              for n in a.shape)
+                    bad += not np.array_equal(a[k], d[k])
+                d.close()
+        ok(bad == 0, "random mappings, whole and in part (%s)" % libver)
+
+    # unlimited selections: with the source's extent, and with the number of sources
+    q = vp("grow.h5")
+    with h5py.File(vp("g.h5"), "w") as h:
+        h.create_dataset("d", data=np.arange(35).reshape(7, 5), maxshape=(None, 5), chunks=(2, 5))
+        h.create_dataset("w", data=np.arange(40).reshape(5, 8), maxshape=(5, None), chunks=(5, 3))
+    for i in (0, 1, 2, 4):
+        with h5py.File(vp("n%d.h5" % i), "w") as h:
+            h["d"] = np.full((2, 5), i)
+            h["100%b"] = np.full((2, 5), i)
+
+    def growing(h, name, vsel, ssel, sdims, file, dset, fixed=False):
+        dcpl = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
+        dcpl.set_fill_value(np.array(-1, "i8"))
+        vs = h5py.h5s.create_simple((40, 5), (UNL, 5))
+        vs.select_hyperslab(*vsel)
+        ss = h5py.h5s.create_simple(sdims, tuple(UNL for _ in sdims))
+        ss.select_hyperslab(*ssel)
+        dcpl.set_virtual(vs, file, dset, ss)
+        if fixed:
+            v2, s2 = h5py.h5s.create_simple((40, 5), (UNL, 5)), h5py.h5s.create_simple((2, 5))
+            v2.select_hyperslab((25, 0), (2, 5))
+            dcpl.set_virtual(v2, b"n1.h5", b"d", s2)
+        h5py.h5d.create(h.id, name, h5py.h5t.NATIVE_INT64, h5py.h5s.create_simple((40, 5), (UNL, 5)), dcpl)
+    with h5py.File(q, "w", libver="latest") as h:
+        growing(h, b"plain", ((0, 0), (UNL, 1), (1, 1), (1, 5)), ((0, 0), (UNL, 1), (1, 1), (1, 5)), (7, 5), b"g.h5", b"d")
+        growing(h, b"stride", ((1, 0), (UNL, 1), (5, 1), (2, 5)), ((0, 0), (UNL, 1), (3, 1), (2, 5)), (7, 5), b"g.h5", b"d")
+        growing(h, b"sparse", ((1, 0), (UNL, 1), (3, 1), (1, 5)), ((0, 0), (UNL, 1), (2, 1), (1, 5)), (7, 5), b"g.h5", b"d")
+        growing(h, b"part", ((1, 0), (UNL, 1), (5, 1), (3, 5)), ((0, 0), (UNL, 1), (1, 1), (1, 5)), (7, 5), b"g.h5", b"d")
+        growing(h, b"both", ((0, 0), (UNL, 1), (1, 1), (1, 5)), ((0, 0), (UNL, 1), (1, 1), (1, 5)), (7, 5), b"g.h5", b"d", True)
+        growing(h, b"nosource", ((0, 0), (UNL, 1), (1, 1), (1, 5)), ((0, 0), (UNL, 1), (1, 1), (1, 5)), (7, 5), b"nothere.h5", b"d")
+        growing(h, b"files", ((0, 0), (UNL, 1), (3, 1), (2, 5)), ((0, 0), (1, 1), (1, 1), (2, 5)), (2, 5), b"n%b.h5", b"d")
+        growing(h, b"percent", ((0, 0), (UNL, 1), (2, 1), (2, 5)), ((0, 0), (1, 1), (1, 1), (2, 5)), (2, 5), b"n%b.h5", b"100%%b")
+    for name in ("plain", "stride", "sparse", "part", "both", "nosource", "files", "percent"):
+        both(q, name, "unlimited: " + name)
+    with neoh5.File(vp("g.h5"), "r+") as f:
+        f["d"].resize((9, 5))
+        f["d"][7:9, :] = 77
+    both(q, "plain", "unlimited: after the source has grown")
+    both(q, "part", "unlimited: a part of a block")
+    with h5py.File(vp("g.h5"), "r+") as h:
+        h["d"].resize((3, 5))
+    both(q, "stride", "unlimited: after the source has shrunk")
+
+    # written by NeoH5
+    q = vp("new.h5")
+    with neoh5.File(q, "w") as f:
+        f["here"] = np.arange(10)
+        n = src[0].shape[0]
+        f.create_virtual("stack", (4 * n, 8, 10), "i4", [((slice(i * n, i * n + n),), "s%d.h5" % i, "d", (6, 8, 10), None) for i in range(4)])
+        f.create_virtual("weave", (4 * n, 8, 10), "i4", [((slice(i, None, 4),), "s%d.h5" % i, "d", (6, 8, 10), None) for i in range(4)])
+        f.create_virtual("sheets", (5, 8, 10), "f8", [((i,), "s%d.h5" % i, "d", (6, 8, 10), (2,)) for i in range(4)], fillvalue=0.5)
+        f.create_virtual("same", (2, 10), "i8", [((1,), ".", "here", (10,), None)])
+        f.create_virtual("nested", (3, 10), "i8", [((slice(0, 2),), ".", "same", (2, 10), None)])
+        f.create_virtual("grow", (1, 5), "i8", [(None, "g.h5", "d", (None, 5), None)], maxshape=(None, 5))
+        f.create_virtual("count", (1, 5), "i8", [((slice(0, None), ), "n%b.h5", "d", (2, 5), (slice(0, 1),))], maxshape=(None, 5))
+        f.create_virtual("missing", (3, 4), "i4", [(None, "nothere.h5", "d", (3, 4), None)], fillvalue=9)
+        refused("a mapping of different sizes", lambda: f.create_virtual("bad", (3,), "i4", [(None, ".", "here", (4,), None)]), "selects 4")
+        refused("a mapping outside", lambda: f.create_virtual("bad", (3,), "i4", [((slice(1, 4),), ".", "here", (3,), None)]), "outside")
+        ok("bad" not in f, "nothing is left of a refused one")
+    stack = np.concatenate([src[i] for i in range(4)])
+    weave = np.stack([src[i] for i in range(4)], 1).reshape(stack.shape)
+    with neoh5.File(q) as f:
+        ok(np.array_equal(f["stack"][()], stack) and np.array_equal(f["weave"][()], weave) and np.array_equal(f["weave"][3:20:3, 2, 1:9:2], weave[3:20:3, 2, 1:9:2]),
+           "new: stacked and interleaved")
+        ok(f["same"][1, 3] == 3 and f["nested"][1, 4] == 4 and f["nested"][2, 4] == 0, "new: the same file, and nested")
+        ok(np.all(f["missing"][()] == 9), "new: a missing source gives the fill value")
+    with neoh5.File(vp("loop.h5"), "w") as f:
+        f.create_virtual("loop", (3,), "i4", [(None, ".", "loop", (3,), None)])
+        refused("a dataset that shows itself", lambda: f["loop"][()], "nested virtual datasets")
+    for name in ("stack", "weave", "sheets", "same", "nested", "grow", "count", "missing"):
+        both(q, name, "new: %s, read by libhdf5" % name)
+    ok(h5dump_ok(q, "-p", "-H"), "new: h5dump")
+
+    # writing goes to the sources
+    with neoh5.File(q, "r+") as f:
+        f["weave"][4:9, 1, ::3] = 5
+        refused("writing where there is no source", lambda: f["sheets"].__setitem__(Ellipsis, 1), "no source")
+        refused("writing to a missing source", lambda: f["missing"].__setitem__(Ellipsis, 1), "missing")
+    weave[4:9, 1, ::3] = 5
+    with h5py.File(q, "r") as h, h5py.File(vp("s1.h5"), "r") as g:
+        ok(np.array_equal(h["weave"][()], weave) and g["d"][1, 1, 3] == 5, "writing through a virtual dataset")
+    with h5py.File(vp("str.h5"), "w") as h:
+        h["s"] = ["a", "bcd", "", "long text"]
+    with neoh5.File(vp("strv.h5"), "w") as f:
+        f.create_virtual("v", (6,), object, [((slice(1, 5),), "str.h5", "s", (4,), None)])
+    with neoh5.File(vp("strv.h5")) as f:
+        ok([x.decode() for x in f["v"][()]] == ["", "a", "bcd", "", "long text", ""], "strings of variable length")
+
+
+def shared():
+    inc, lib = "/usr/include/hdf5/serial", "/usr/lib/x86_64-linux-gnu/hdf5/serial"
+    if not os.path.exists(inc) or not shutil.which("gcc"):
+        return
+    print("== shared object header messages")
+    c = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shared_messages.c")
+    env = {k: v for k, v in os.environ.items() if k != "LD_PRELOAD"}
+    subprocess.run(["gcc", "-I" + inc, c, "-o", path("shared"), "-L" + lib, "-lhdf5"], check=True, env=env)
+    p = path("shared.h5")
+    subprocess.run([path("shared"), p], check=True, env=env)
+
+    def same():
+        with h5py.File(p, "r") as h, neoh5.File(p) as f:
+            return sorted(h) == sorted(f.keys()) and all(
+                np.array_equal(h[k][()], f[k][()]) and sorted(h[k].attrs) == sorted(f[k].attrs)
+                and all(np.array_equal(h[k].attrs[a], f[k].attrs[a]) for a in h[k].attrs) for k in h)
+    attempt("read", same)
+    with neoh5.File(p, "r+") as f:
+        f["d1"].attrs["new"] = 3
+        f["d2"].attrs["at3"] = 4
+        f["fresh"] = np.arange(3)
+        f["d3"][1:3, :] = f["d0"][1:3, :]
+    attempt("and after changes", same)
+    ok(h5dump_ok(p), "h5dump")
+
+
 attributes()
 filters()
 links()
 numbers()
+virtual()
+shared()
 print("\n%d failure(s)" % len(fails))
 sys.exit(1 if fails else 0)

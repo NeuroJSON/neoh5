@@ -480,7 +480,8 @@ static void decodeLayout(const Bytes& raw, File* f, Store& s, const Shape& sp) {
             s.addr = r.addr();
         }
     } else if (s.cls == 3) {
-        fail("virtual datasets are not supported");
+        s.addr = r.addr();
+        s.vidx = r.u4();
     } else {
         fail("unknown layout class %d", s.cls);
     }
@@ -489,9 +490,12 @@ static void decodeLayout(const Bytes& raw, File* f, Store& s, const Shape& sp) {
 
 static Bytes encodeLayout(const Store& s) {
     Wr w;
-    w.u1(3);
+    w.u1(s.cls == 3 ? 4 : 3);
     w.u1(s.cls);
-    if (s.cls == 0) {
+    if (s.cls == 3) {
+        w.addr(s.addr);
+        w.u4(s.vidx);
+    } else if (s.cls == 0) {
         w.u2(s.inl.size());
         w.raw(s.inl.data(), s.inl.size());
     } else if (s.cls == 1) {
@@ -583,6 +587,9 @@ void Dataset::load() {
     if (st.cls == 1 && st.ver < 3) {
         st.size = space.npoints() * ftype->size;
     }
+    if (st.cls == 2 && std::count(st.cdims.begin(), st.cdims.end(), 0)) {
+        fail("a chunk has a size of zero");
+    }
     if (st.cls == 2 && st.cdims.size() != space.dims.size()) {
         fail("chunk rank mismatch");
     }
@@ -591,6 +598,9 @@ void Dataset::load() {
     }
     if (node->find(M_EFL)) {
         extfile = "external";
+    }
+    if (st.cls == 3) {
+        loadVirtual();
     }
 }
 
@@ -707,12 +717,13 @@ void Dataset::loadChunks() {
     for (int d = 0; d < r; d++) {
         curg[d] = (space.dims[d] + st.cdims[d] - 1) / st.cdims[d];
         u64 md = d < (int)space.maxdims.size() ? space.maxdims[d] : space.dims[d];
-        maxg[d] = md == UNDEF ? UNDEF : (md + st.cdims[d] - 1) / st.cdims[d];
+        maxg[d] = md == UNDEF ? UNDEF : std::max<u64>(1, (md + st.cdims[d] - 1) / st.cdims[d]);
     }
     if (st.addr == UNDEF) {
         return;
     }
     bool filt = !filters.empty();
+    const size_t least = f->so + (filt ? 5 : 0);       // an array element: address, and size and mask
     switch (st.idx) {
         case 0:
             btree1Walk(f, st.addr, r, chunks, st.cdims);
@@ -728,7 +739,10 @@ void Dataset::loadChunks() {
         case 2: {     // implicit: every chunk of the max grid, in order
             u64 n = 1;
             for (int d = 0; d < r; d++) {
-                n *= maxg[d];
+                n = n > f->fileSize() / maxg[d] ? UNDEF : n * maxg[d];
+            }
+            if (n > f->fileSize() / std::max<u64>(1, cb)) {      // all of them are allocated
+                fail("bad implicit chunk index");
             }
             std::vector<u64> sc;
             for (u64 i = 0; i < n; i++) {
@@ -758,6 +772,9 @@ void Dataset::loadChunks() {
             int pbits = h.u1();
             u64 nent = h.len();
             u64 dba = h.addr();
+            if (esz < least || pbits > 32 || nent > f->fileSize() / esz) {
+                fail("bad fixed array header");
+            }
             size_t pre = 4 + 1 + 1 + f->so;
             u64 psz = 1ull << pbits;
             std::vector<u64> sc;
@@ -816,6 +833,9 @@ void Dataset::loadChunks() {
             if (iba == UNDEF) {
                 break;
             }
+            if (esz < least || maxbits > 64 || !dbmin || sbminp < 2 || pgbits > 32 || log2floor(dbmin) > maxbits) {
+                fail("bad extensible array header");
+            }
             int nsblks = 1 + (maxbits - log2floor(dbmin));
             std::vector<u64> sndb(nsblks), snel(nsblks), sstart(nsblks), sdblk(nsblks);
             u64 si = 0, sd = 0;
@@ -829,7 +849,7 @@ void Dataset::loadChunks() {
             }
             int ibnsb = 2 * log2floor(sbminp);
             size_t ndba = (size_t)(2 * (sbminp - 1));
-            size_t nsba = nsblks - ibnsb;
+            size_t nsba = nsblks > ibnsb ? nsblks - ibnsb : 0;
             int aoff = (maxbits + 7) / 8;
             u64 pgn = 1ull << pgbits;
             // swizzled grid: unlimited dim first
@@ -1122,6 +1142,9 @@ void Dataset::read(const Type& mt, const Shape& fsel, const Shape& msel, void* v
     if (n != msel.nselected()) {
         fail("file and memory selections have different sizes (%llu vs %llu)", (unsigned long long)n, (unsigned long long)msel.nselected());
     }
+    if (n == UNDEF) {
+        fail("an unlimited selection only describes virtual datasets");
+    }
     if (!n) {
         return;
     }
@@ -1153,6 +1176,10 @@ void Dataset::read(const Type& mt, const Shape& fsel, const Shape& msel, void* v
         }
         return fillbuf.data();
     };
+    if (st.cls == 3) {
+        virtualIO(mt, fsel, msel, buf, false);
+        return;
+    }
     int r = space.rank();
     MemMap mm(msel);
     std::vector<u64> bs, bc;
@@ -1381,7 +1408,7 @@ void Dataset::write(const Type& mt, const Shape& fsel, const Shape& msel, const 
     const u8* buf = (const u8*)vbuf;
     File* f = node->f;
     if (!f->rw) {
-        fail("file is opened read-only");
+        fail("file '%s' is opened read-only", f->path.c_str());
     }
     if (!extfile.empty()) {
         fail("external storage is not supported");
@@ -1390,7 +1417,14 @@ void Dataset::write(const Type& mt, const Shape& fsel, const Shape& msel, const 
     if (n != msel.nselected()) {
         fail("file and memory selections have different sizes");
     }
+    if (n == UNDEF) {
+        fail("an unlimited selection only describes virtual datasets");
+    }
     if (!n) {
+        return;
+    }
+    if (st.cls == 3) {
+        virtualIO(mt, fsel, msel, const_cast<u8*>(buf), true);
         return;
     }
     const Type& ft = *ftype;
@@ -1670,6 +1704,9 @@ u64 Dataset::storageSize() {
     if (st.cls == 1) {
         return st.addr == UNDEF ? 0 : st.size;
     }
+    if (st.cls == 3) {
+        return 0;
+    }
     loadChunks();
     u64 s = 0;
     for (auto it = chunks.begin(); it != chunks.end(); ++it) {
@@ -1688,10 +1725,13 @@ DatasetP createDataset(File* f, const TypeP& mtype, const Shape& sp, const DCrea
             unlim = true;
         }
     int layout = opt.layout;
+    if (layout == 3 && !opt.filters.empty()) {
+        fail("virtual datasets cannot have filters");
+    }
     if (layout < 0) {
         layout = (unlim || !opt.filters.empty() || !opt.chunk.empty()) ? 2 : 1;
     }
-    if ((unlim || !opt.filters.empty()) && layout != 2) {
+    if ((unlim || !opt.filters.empty()) && layout != 2 && layout != 3) {
         fail("extendible or filtered datasets must be chunked");
     }
     if (layout == 2 && r == 0) {
@@ -1813,7 +1853,11 @@ DatasetP createDataset(File* f, const TypeP& mtype, const Shape& sp, const DCrea
         s.maxdims = s.dims;
     }
     Bytes sb = encodeShape(s);
-    Bytes fb = encodeFill(layout == 2 ? 3 : 1, opt.fillt, !fill.empty(), fill);
+    if (layout == 3 && !opt.vmaps.empty()) {
+        const Bytes v = encodeVirtual(f, opt.vmaps, s);
+        f->gput(v.data(), v.size(), st.addr, st.vidx);
+    }
+    Bytes fb = encodeFill(layout >= 2 ? 3 : 1, opt.fillt, !fill.empty(), fill);
     Bytes lb = encodeLayout(st);
     Bytes pb = filters.empty() ? Bytes() : encodeFilters(filters);
     size_t need = sb.size() + tb.size() + fb.size() + lb.size() + pb.size() + 5 * 6 + 96;

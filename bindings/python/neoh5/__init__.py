@@ -49,6 +49,11 @@ class CreateOpts(C.Structure):
                 ("lzf", C.c_int), ("nbit", C.c_int), ("scaleoffset", C.c_int), ("scale", C.c_int)]
 
 
+class VSource(C.Structure):
+    _fields_ = [("file", C.c_char_p), ("dataset", C.c_char_p), ("start", U64P), ("count", U64P), ("stride", U64P),
+                ("src_rank", C.c_int), ("src_dims", U64P), ("src_start", U64P), ("src_count", U64P), ("src_stride", U64P)]
+
+
 def _sig(name, res, *args):
     f = getattr(lib, name)
     f.restype = res
@@ -88,6 +93,7 @@ _sig("nh5_create", H, H, C.c_char_p, H, C.c_int, U64P, U64P, C.POINTER(CreateOpt
 _sig("nh5_read", C.c_int, H, H, U64P, U64P, U64P, C.c_void_p)
 _sig("nh5_write", C.c_int, H, H, U64P, U64P, U64P, C.c_void_p)
 _sig("nh5_resize", C.c_int, H, U64P)
+_sig("nh5_create_virtual", H, H, C.c_char_p, H, C.c_int, U64P, U64P, C.c_void_p, C.c_int, C.POINTER(VSource))
 _sig("nh5_layout", C.c_int, H, U64P)
 _sig("nh5_nattrs", C.c_int64, H)
 _sig("nh5_attr_name", C.c_int, H, C.c_int64, C.c_char_p, C.c_size_t)
@@ -503,6 +509,47 @@ class Group(_Node):
         if data is not None and data.size:
             d[...] = data
         return d
+
+    def create_virtual(self, path, shape, dtype, sources, maxshape=None, fillvalue=None):
+        """a dataset that shows parts of others. Each source is (where, file, dataset, extent, part):
+        where in the new dataset, and which part of the source, as a tuple of slices or None for
+        all of it. A slice without an end is unlimited where maxshape (for where) or the extent
+        is None: the dataset then grows with the source, or with the number of sources if a name
+        contains %b"""
+        def slab(key, dims):
+            if key is None and None not in dims:
+                return None, None, None
+            key = () if key is None else tuple(key)
+            key = key + (slice(None),) * (len(dims) - len(key))
+            st, cn, sd = [], [], []
+            for k, n in zip(key, dims):
+                k = slice(k, k + 1) if not isinstance(k, slice) else k
+                a, s = k.start or 0, k.step or 1
+                st.append(a)
+                sd.append(s)
+                if k.stop is None and n is None:
+                    cn.append(2**64 - 1)
+                else:
+                    cn.append(max(0, ((n if k.stop is None else k.stop) - a + s - 1) // s))
+            return _u64(st), _u64(cn), _u64(sd)
+
+        grow = shape if maxshape is None else [None if m is None else n for n, m in zip(shape, maxshape)]
+        v = (VSource * max(1, len(sources)))()
+        for o, (where, file, dset, extent, part) in zip(v, sources):
+            o.file, o.dataset = os.fspath(file).encode(), dset.encode()
+            o.start, o.count, o.stride = slab(where, grow)
+            o.src_rank, o.src_dims = len(extent), _u64([1 if n is None else n for n in extent])
+            o.src_start, o.src_count, o.src_stride = slab(part, extent)
+        dt = np.dtype(dtype)
+        fv = None if fillvalue is None else np.array(fillvalue, dtype=dt)
+        mx = None if maxshape is None else _u64([2**64 - 1 if m is None else m for m in maxshape])
+        t = _type_for(dt)
+        try:
+            h = _ck(lib.nh5_create_virtual(self.id, path.encode(), t, len(shape), _u64(shape), mx,
+                                           None if fv is None else fv.ctypes.data, len(sources), v))
+        finally:
+            lib.nh5_close(t)
+        return Dataset(h, path)
 
     def __setitem__(self, path, data):
         self.create_dataset(path, data=data)
