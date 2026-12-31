@@ -211,6 +211,11 @@ static std::string canon(const std::string& p) {
     if (realpath(p.c_str(), buf)) {
         return buf;
     }
+#else
+    char buf[_MAX_PATH];
+    if (_fullpath(buf, p.c_str(), sizeof(buf))) {      // one form for each way to write a path
+        return buf;
+    }
 #endif
     return p;
 }
