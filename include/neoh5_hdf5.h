@@ -32,7 +32,7 @@ extern "C" {
 #define H5_VERS_MAJOR 1
 #define H5_VERS_MINOR 10
 #define H5_VERS_RELEASE 7
-#define H5_VERS_INFO "NeoH5 0.1.0 (HDF5 1.10 API)"
+#define H5_VERS_INFO "NeoH5 0.2.0 (HDF5 1.10 API)"
 #define H5_VERSION_GE(a,b,c) (((H5_VERS_MAJOR==a) && (H5_VERS_MINOR==b) && (H5_VERS_RELEASE>=c)) || \
                               ((H5_VERS_MAJOR==a) && (H5_VERS_MINOR>b)) || (H5_VERS_MAJOR>a))
 #define H5_VERSION_LE(a,b,c) (((H5_VERS_MAJOR==a) && (H5_VERS_MINOR==b) && (H5_VERS_RELEASE<=c)) || \

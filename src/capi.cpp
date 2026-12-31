@@ -373,7 +373,7 @@ const char* nh5_errmsg(void) {
     return g_err.c_str();
 }
 const char* nh5_version(void) {
-    return "NeoH5 0.1.0";
+    return "NeoH5 0.2.0";
 }
 
 nh5_t nh5_open(const char* path, const char* mode) {

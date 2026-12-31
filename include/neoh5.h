@@ -37,7 +37,7 @@ extern "C" {
 #endif
 
 #define NEOH5_VERSION_MAJOR 0
-#define NEOH5_VERSION_MINOR 1
+#define NEOH5_VERSION_MINOR 2
 #define NEOH5_VERSION_PATCH 0
 
 typedef int64_t nh5_t;
