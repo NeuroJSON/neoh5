@@ -1,8 +1,8 @@
 /*
  * NeoH5 - HDF5-compatible C API (HDF5 1.10 API level)
  * Copyright (C) 2026 Qianqian Fang <q.fang at neu.edu>
- * License: BSD-3-Clause OR GPL-3.0-or-later
- * API declarations and constants follow HDF5; see LICENSE-HDF5.txt
+ * SPDX-License-Identifier: BSD-3-Clause OR GPL-3.0-or-later
+ * API declarations and constants follow HDF5 (notice: LICENSE-HDF5.txt)
  *
  * Source code written for the HDF5 C library compiles against this header
  * unchanged for the functions listed here. All functions are exported with

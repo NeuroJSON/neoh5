@@ -1,7 +1,7 @@
 /*
  * NeoH5 - HDF5-compatible API on top of the NeoH5 core
  * Copyright (C) 2026 Qianqian Fang <q.fang at neu.edu>
- * License: BSD-3-Clause OR GPL-3.0-or-later
+ * SPDX-License-Identifier: BSD-3-Clause OR GPL-3.0-or-later
  */
 #include "handles.hpp"
 #include "../include/neoh5_hdf5.h"

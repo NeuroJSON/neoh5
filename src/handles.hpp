@@ -1,7 +1,7 @@
 /*
  * NeoH5 - handle table shared by the native and the HDF5-compatible APIs
  * Copyright (C) 2026 Qianqian Fang <q.fang at neu.edu>
- * License: BSD-3-Clause OR GPL-3.0-or-later
+ * SPDX-License-Identifier: BSD-3-Clause OR GPL-3.0-or-later
  */
 #ifndef NEOH5_HANDLES_HPP
 #define NEOH5_HANDLES_HPP

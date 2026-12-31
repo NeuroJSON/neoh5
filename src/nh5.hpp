@@ -1,7 +1,7 @@
 /*
  * NeoH5 - an independent, compact implementation of the HDF5 file format
  * Copyright (C) 2026 Qianqian Fang <q.fang at neu.edu>
- * License: BSD-3-Clause OR GPL-3.0-or-later
+ * SPDX-License-Identifier: BSD-3-Clause OR GPL-3.0-or-later
  *
  * nh5.hpp: the internal data model. Nothing here crosses the C ABI.
  *

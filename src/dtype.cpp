@@ -1,7 +1,7 @@
 /*
  * NeoH5 - element types: decoding, encoding, layouts and conversion
  * Copyright (C) 2026 Qianqian Fang <q.fang at neu.edu>
- * License: BSD-3-Clause OR GPL-3.0-or-later
+ * SPDX-License-Identifier: BSD-3-Clause OR GPL-3.0-or-later
  */
 #include "nh5.hpp"
 #include <cmath>

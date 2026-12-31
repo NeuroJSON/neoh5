@@ -29,8 +29,8 @@
 **  (miniz.c, miniz.h) with its own license; see NOTICE.md.
 **
 **  \section slicense License
-**          BSD-3-Clause OR GPL-3.0-or-later, at your option; see LICENSE-BSD.txt
-**          and LICENSE-GPL.txt in the repository root.
+**  SPDX-License-Identifier: BSD-3-Clause OR GPL-3.0-or-later
+**
 **          The gzip framing over miniz is written from RFC 1952 and the
 **          base64 functions from RFC 4648. See src/zmat/NOTICE.md.
 *******************************************************************************/
