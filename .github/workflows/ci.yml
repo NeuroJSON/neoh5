@@ -1,0 +1,108 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: gcc, zlib
+            make: CXX=g++ CC=gcc
+          - name: gcc, miniz
+            make: CXX=g++ CC=gcc MINIZ=1
+          - name: clang, zlib
+            make: CXX=clang++ CC=clang
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install libhdf5 (the reference), h5py and numpy
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zlib1g-dev libhdf5-dev hdf5-tools
+          python3 -m venv "$HOME/py"
+          "$HOME/py/bin/pip" install numpy h5py
+          echo "$HOME/py/bin" >> "$GITHUB_PATH"
+      - name: Build
+        run: make -j4 ${{ matrix.make }}
+      - name: Test
+        run: make test ${{ matrix.make }}
+
+  sanitizers:
+    name: Linux (address and undefined behavior sanitizers)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install libhdf5 (the reference), h5py and numpy
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zlib1g-dev libhdf5-dev hdf5-tools
+          python3 -m venv "$HOME/py"
+          "$HOME/py/bin/pip" install numpy h5py
+          echo "$HOME/py/bin" >> "$GITHUB_PATH"
+      - name: Build
+        run: make -j4 CXX="g++ -fsanitize=address,undefined" CC="gcc -fsanitize=address,undefined" OPT="-O1 -g"
+      - name: Test
+        env:
+          ASAN_OPTIONS: detect_leaks=0:allocator_may_return_null=1
+          UBSAN_OPTIONS: halt_on_error=1
+        run: |
+          rt="$(g++ -print-file-name=libasan.so):$(g++ -print-file-name=libubsan.so)"
+          w="$RUNNER_TEMP/w"
+          run() { LD_PRELOAD="$rt" python3 "$@"; }
+          run tests/gen_corpus.py "$w/c"
+          run tests/compare_read.py "$w"/c/earliest.h5 "$w"/c/latest.h5 "$w"/c/v18.h5 "$w"/c/userblock.h5
+          run tests/test_write.py "$w/w"
+          run tests/test_features.py "$w/f"
+
+  macos:
+    name: macOS
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - run: python3 -m pip install numpy h5py
+      - run: make -j3 CXX=clang++ CC=clang
+      - run: make test CXX=clang++ CC=clang
+
+  windows:
+    name: Windows (MinGW-w64)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Install h5py and numpy
+        shell: pwsh
+        run: python -m pip install numpy h5py
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          path-type: inherit
+          install: make mingw-w64-ucrt-x86_64-gcc
+      - run: make -j4 MINIZ=1 CXX=g++ CC=gcc
+      - run: make test MINIZ=1 CXX=g++ CC=gcc PYTHON="$(cygpath -u "$pythonLocation")/python.exe"

@@ -2,17 +2,21 @@
 """Run the NeoH5 test-suite. Needs python3, numpy, h5py; uses libhdf5 C
 headers and h5dump when available for the cross-implementation checks."""
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
 import shutil
-import resource
 
 here = os.path.dirname(os.path.abspath(__file__))
 root = os.path.dirname(here)
 work = tempfile.mkdtemp(prefix="neoh5_test_")
 # never let a runaway test take the machine down
-resource.setrlimit(resource.RLIMIT_AS, (8 << 30, 8 << 30))
+try:
+    import resource
+    resource.setrlimit(resource.RLIMIT_AS, (8 << 30, 8 << 30))
+except (ImportError, ValueError, OSError):
+    pass                        # not on this system
 results = []
 
 
@@ -38,8 +42,13 @@ c = os.path.join(here, "h5compat_test.c")
 cw = os.path.join(work, "c")
 os.makedirs(cw)
 neo = os.path.join(cw, "t_neo")
-ok = subprocess.run(["gcc", "-O1", "-I" + os.path.join(root, "include"), c, "-o", neo,
-                     os.path.join(root, "lib", "libneoh5.a"), "-lstdc++", "-lz", "-lpthread", "-lm"]).returncode == 0
+cc, cxx = shlex.split(os.environ.get("CC") or "gcc"), shlex.split(os.environ.get("CXX") or "g++")
+if os.name == "nt":
+    neo += ".exe"
+link = shlex.split(os.environ.get("NEOH5_LINK") or "-lz -lpthread")
+obj = os.path.join(cw, "neo.o")
+ok = subprocess.run([*cc, "-O1", "-I" + os.path.join(root, "include"), "-c", c, "-o", obj]).returncode == 0
+ok = ok and subprocess.run([*cxx, obj, os.path.join(root, "lib", "libneoh5.a"), "-o", neo, *link]).returncode == 0
 have_hdf5 = os.path.exists(os.path.join(inc, "hdf5.h"))
 if ok and have_hdf5:
     ref = os.path.join(cw, "t_hdf5")
