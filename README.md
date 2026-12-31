@@ -1,12 +1,65 @@
 # NeoH5
 
 A compact, independent implementation of the HDF5 file format in C++11. It reads and writes
-HDF5 files without the HDF5 library.
+HDF5 files without the HDF5 library. All of it is one library of about 16,000 lines whose only
+dependency, zlib, is optional.
 
 - **Native C API**: `include/neoh5.h`
 - **HDF5-compatible C API** (HDF5 1.10 level): `include/neoh5_hdf5.h`. The functions are exported
   with a `neoh5_` prefix and mapped by macros, so NeoH5 can share a process with libhdf5.
 - **Python binding** (ctypes): `bindings/python/neoh5`
+
+## What it supports
+
+- **Files** in every version of the format, from the original one to that of HDF5 2.0: all
+  superblocks, object headers, group and link forms, and all chunk indexes. New files use the
+  format of HDF5 1.8, which every later version reads (virtual datasets need 1.10, the native
+  complex type 2.0).
+- **Datasets**: compact, contiguous, chunked and virtual; resizing; hyperslab, point and combined
+  selections; fill values. Chunks are read, written and compressed in parallel threads.
+- **Virtual datasets**: any mapping, unlimited selections that grow with a source, numbered
+  sources (`%b`); reading, writing through to the sources, and creating.
+- **Filters**: deflate, shuffle, Fletcher-32, N-bit, scale-offset and LZF, and filters that a
+  program registers (`nh5_register_filter`, `H5Zregister`).
+- **Datatypes**: integers and floating-point numbers of any layout up to 64-bit integers and
+  128-bit floats, strings, bit fields, opaque data, records, enumerations, arrays,
+  variable-length data, object and region references, and the complex numbers of HDF5 2.0;
+  committed types.
+- **Attributes** of any size, **links** (hard, soft and external), comments, and shared message
+  tables (reading).
+
+## Limits
+
+- No SZIP filter, external raw data files (`H5Pset_external`), VAX floats or the reference types
+  that came with HDF5 1.12. A chunk of a filter that is not available is an error, not raw data.
+- 128-bit and 80-bit floats are read as `double`, the precision they are converted through.
+- No parallel (MPI) I/O and no SWMR mode, and files are not locked: other programs must not
+  write a file at the same time.
+- Calls are not thread-safe: use the library from one thread at a time. It uses threads itself.
+- Space freed by deleting or rewriting objects is not used again; copy the file to reclaim it.
+- Chunks are smaller than 4 GiB. In objects in the format before HDF5 1.8, attributes are
+  smaller than 64 KiB.
+- The HDF5-compatible API has about 400 of HDF5 1.10's functions, not all, and none of the
+  high-level libraries (Lite, Image, Table, ...). A program that needs a missing one does not
+  compile.
+- Settings that tune how libhdf5 works (caches, buffers, alignment, library version bounds, the
+  sizes of old-style group nodes) are accepted and have no effect. So is the choice of a file
+  driver: a file of the core driver is an ordinary file, also when it asks not to be saved.
+
+## Python
+
+```python
+import neoh5
+with neoh5.File("data.h5", "w") as f:
+    f.create_dataset("a/b", data=x, chunks=(100, 100), compression="gzip")   # or "lzf"
+    f["a/b"].attrs["unit"] = "mm"
+    f.create_virtual("all", (3, 50), "f8",
+                     [((i,), "part%d.h5" % i, "x", (50,), None) for i in range(3)])
+```
+
+`create_dataset` also takes `shuffle`, `fletcher32`, `nbit`, `scaleoffset`, `fillvalue`,
+`maxshape` and `native_complex`. The last stores complex numbers in HDF5 2.0's own datatype; the
+default is a record with the members `r` and `i`, which all versions of HDF5 read.
 
 ## Build
 
