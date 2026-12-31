@@ -2216,6 +2216,11 @@ int H5Tget_array_dims1(hid_t id, hsize_t dims[], int perm[]) {
         }
     return n;
 }
+hid_t H5Tcomplex_create(hid_t base) {
+    H5_TRY
+    return newType(mkcomplex(typeOf(base)));
+    H5_END(-1)
+}
 hid_t H5Tvlen_create(hid_t base) {
     H5_TRY
     TypeP t(new Type());

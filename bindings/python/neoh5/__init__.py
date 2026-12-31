@@ -75,6 +75,7 @@ _sig("nh5_type_record", H, C.c_size_t)
 _sig("nh5_type_add_field", C.c_int, H, C.c_char_p, C.c_size_t, H)
 _sig("nh5_type_array", H, H, C.c_int, U64P)
 _sig("nh5_type_list", H, H)
+_sig("nh5_type_complex", H, H)
 _sig("nh5_type_enum", H, H)
 _sig("nh5_type_add_enum", C.c_int, H, C.c_char_p, C.c_void_p)
 _sig("nh5_type_of", H, H)
@@ -135,7 +136,7 @@ class _T:
                 lib.nh5_close(ft.value)
                 self.fields.append((nm.value.decode(), off.value, sub))
                 self.vlen |= sub.vlen
-        elif ti.cls in (8, 9, 10):
+        elif ti.cls in (8, 9, 10, 11):
             b = _ck(lib.nh5_type_base(h))
             self.base = _T(b)
             lib.nh5_close(b)
@@ -165,6 +166,11 @@ class _T:
             return np.dtype((self.base.raw_dtype(), tuple(ti.dims[:ti.rank])))
         if c == 9:
             return np.dtype([("len", "u8"), ("p", "u8")])
+        if c == 11:
+            part = self.base.raw_dtype()
+            if self.size in (8, 16):
+                return np.dtype(part.str[0] + "c" + str(self.size))
+            return np.dtype([("r", part), ("i", part)])       # numpy has no complex of this size
         return np.dtype("V%d" % self.size)
 
     def decode(self, a):
@@ -222,7 +228,7 @@ def _read(h, start=None, count=None, stride=None):
         lib.nh5_close(mt)
 
 
-def _type_for(dt):
+def _type_for(dt, native_complex=False):
     """numpy dtype -> NeoH5 type handle (caller closes)"""
     dt = np.dtype(dt)
     if dt.kind in "iu":
@@ -235,6 +241,11 @@ def _type_for(dt):
         return _ck(lib.nh5_type_string(dt.itemsize, 0))
     if dt.kind in "OU":
         return _ck(lib.nh5_type_string(0, 1))
+    if dt.kind == "c" and native_complex:
+        f = _ck(lib.nh5_type_float(dt.itemsize // 2))
+        h = _ck(lib.nh5_type_complex(f))
+        lib.nh5_close(f)
+        return h
     if dt.kind == "c":
         h = _ck(lib.nh5_type_record(dt.itemsize))
         f = _ck(lib.nh5_type_float(dt.itemsize // 2))
@@ -391,7 +402,7 @@ class Dataset(_Node):
         try:
             t = _T(mt)
             v = np.asarray(value)
-            if v.dtype.kind == "c":
+            if v.dtype.kind == "c" and t.raw_dtype().names:
                 h = v.dtype.itemsize // 2
                 v = np.ascontiguousarray(v).view(np.dtype([("r", "<f%d" % h), ("i", "<f%d" % h)]))
             if t.cls == 3 and t.info.is_vlen_str:
@@ -457,7 +468,9 @@ class Group(_Node):
 
     def create_dataset(self, path, shape=None, dtype=None, data=None, chunks=None, maxshape=None,
                        compression=None, shuffle=False, fletcher32=False, fillvalue=None, layout=-1,
-                       nbit=False, scaleoffset=None):
+                       nbit=False, scaleoffset=None, native_complex=False):
+        """native_complex stores complex numbers in HDF5 2.0's own type, which older versions of
+        HDF5 cannot read, instead of a record with the members r and i"""
         if data is not None:
             data = np.asarray(data)
             if data.dtype.kind == "U":
@@ -465,7 +478,7 @@ class Group(_Node):
             shape = data.shape if shape is None else shape
             dtype = data.dtype if dtype is None else dtype
         dt = np.dtype(dtype if dtype is not None else "f8")
-        t = _type_for(dt)
+        t = _type_for(dt, native_complex)
         o = CreateOpts()
         o.layout = 2 if (chunks or maxshape or compression is not None or shuffle or fletcher32 or nbit
                          or scaleoffset is not None) else layout

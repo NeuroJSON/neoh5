@@ -209,7 +209,7 @@ struct Wr {
 
 /* ---------------------------------------------------------------- types */
 enum TClass { T_INT = 0, T_FLOAT = 1, T_TIME = 2, T_STRING = 3, T_BITS = 4, T_OPAQUE = 5,
-              T_COMPOUND = 6, T_REF = 7, T_ENUM = 8, T_VLEN = 9, T_ARRAY = 10
+              T_COMPOUND = 6, T_REF = 7, T_ENUM = 8, T_VLEN = 9, T_ARRAY = 10, T_COMPLEX = 11
             };
 
 struct Type;
@@ -239,7 +239,7 @@ struct Type {
     std::string tag;            // opaque tag
     std::vector<Field> fields;  // compound members / enum names (off unused)
     std::vector<Bytes> evals;   // enum values (base size each)
-    TypeP base;                 // enum/vlen/array base
+    TypeP base;                 // enum/vlen/array/complex base
     std::vector<u64> adims;     // array dims
     bool locked = false;        // predefined: immutable
     u64 named = UNDEF;          // address of committed (named) type object, if any
@@ -256,6 +256,7 @@ struct Type {
 TypeP mkint(int bytes, bool sign, bool be = false);
 TypeP mkfloat(int bytes, bool be = false);
 TypeP mklongdouble();                                // this platform's long double
+TypeP mkcomplex(const TypeP& part);                  // two floating-point numbers
 TypeP mkstr(size_t n, bool vlen, u8 pad = 0, u8 cset = 0);
 TypeP clone(const TypeP& t);
 bool same(const Type& a, const Type& b);            // structural equality

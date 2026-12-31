@@ -628,6 +628,11 @@ nh5_t nh5_type_array(nh5_t base, int rank, const uint64_t* dims) {
     return newType(t);
     NH5_CATCH("nh5_type_array", -1)
 }
+nh5_t nh5_type_complex(nh5_t part) {
+    NH5_TRY
+    return newType(mkcomplex(typeOf(part)));
+    NH5_CATCH("nh5_type_complex", -1)
+}
 nh5_t nh5_type_list(nh5_t base) {
     NH5_TRY
     TypeP t(new Type());

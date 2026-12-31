@@ -50,7 +50,7 @@ enum { NH5_BAD = -1, NH5_FILE = 1, NH5_GROUP = 2, NH5_TYPE = 3, NH5_SHAPE = 4,
 /* type classes (equal to HDF5 H5T_class_t) */
 enum { NH5_INT = 0, NH5_FLOAT = 1, NH5_TIME = 2, NH5_STRING = 3, NH5_BITS = 4,
        NH5_OPAQUE = 5, NH5_RECORD = 6, NH5_REF = 7, NH5_ENUM = 8, NH5_LIST = 9,
-       NH5_ARRAY = 10
+       NH5_ARRAY = 10, NH5_COMPLEX = 11
      };
 
 /* predefined (native, little-endian on LE hosts) types; never closed */
@@ -68,7 +68,7 @@ enum { NH5_INT = 0, NH5_FLOAT = 1, NH5_TIME = 2, NH5_STRING = 3, NH5_BITS = 4,
 #define NH5_LDBL ((nh5_t)0x3000000000CLL)   /* the platform's long double */
 
 typedef struct {
-    int cls;            /* NH5_INT ... NH5_ARRAY */
+    int cls;            /* NH5_INT ... NH5_COMPLEX */
     size_t size;        /* bytes per element in memory */
     int is_signed;      /* integers */
     int big_endian;
@@ -127,6 +127,7 @@ NH5API nh5_t nh5_type_string(size_t len, int utf8);   /* len 0 = variable length
 NH5API nh5_t nh5_type_record(size_t size);
 NH5API int nh5_type_add_field(nh5_t rec, const char* name, size_t offset, nh5_t ftype);
 NH5API nh5_t nh5_type_array(nh5_t base, int rank, const uint64_t* dims);
+NH5API nh5_t nh5_type_complex(nh5_t part);                          /* two floats; HDF5 2.0 and later read it */
 NH5API nh5_t nh5_type_list(nh5_t base);               /* variable-length sequence */
 NH5API nh5_t nh5_type_enum(nh5_t base);
 NH5API int nh5_type_add_enum(nh5_t en, const char* name, const void* value);

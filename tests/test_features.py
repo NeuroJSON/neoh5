@@ -361,8 +361,74 @@ def links():
     del os.environ["HDF5_EXT_PREFIX"]
 
 
+def numbers():
+    print("== complex numbers, long double, HDF5 2.0 chunk indexes")
+    z = (rng.normal(size=(5, 7)) + 1j * rng.normal(size=(5, 7))).astype("c16")
+    p = path("complex_new.h5")
+    with neoh5.File(p, "w") as f:
+        f.create_dataset("z", data=z, native_complex=True, chunks=(2, 3), compression=4, fillvalue=1 + 2j)
+        f.create_dataset("z4", data=z.astype("c8"), native_complex=True)
+        f["pair"] = z
+        f["z"][1, :] = 3 - 4j
+    want = z.copy()
+    want[1, :] = 3 - 4j
+    with neoh5.File(p) as f:
+        ok(f["z"][()].dtype == np.dtype("c16") and np.array_equal(f["z"][()], want), "complex: read back")
+        ok(np.array_equal(f["z4"][()], z.astype("c8")) and f["pair"][()].dtype.names == ("r", "i"), "complex: single; a record stays one")
+        ok(f["z"][2, 3] == want[2, 3] and np.array_equal(f["z"][1:4, ::2], want[1:4, ::2]), "complex: parts")
+    if not hasattr(h5py.h5t, "COMPLEX_IEEE_F64LE"):
+        print("  (this h5py has no complex datatype: comparison skipped)")
+        return longdouble()
+    with h5py.File(p, "r") as h:
+        def raw(name, dt):
+            a = np.empty(h[name].shape, dt)
+            h[name].id.read(h5py.h5s.ALL, h5py.h5s.ALL, a, h[name].id.get_type())
+            return a
+        ok(h["z"].id.get_type().get_class() == 11 and np.array_equal(raw("z", "c16"), want) and np.array_equal(raw("z4", "c8"), z.astype("c8")),
+           "complex: read by libhdf5")
+    q = path("complex_h5.h5")
+    with h5py.File(q, "w", libver="latest") as h:
+        for name, t, dt in (("le", h5py.h5t.COMPLEX_IEEE_F64LE, "<c16"), ("be", h5py.h5t.COMPLEX_IEEE_F32BE, ">c8")):
+            d = h5py.h5d.create(h.id, name.encode(), t, h5py.h5s.create_simple(z.shape))
+            d.write(h5py.h5s.ALL, h5py.h5s.ALL, z.astype(dt), t)
+        rec = h5py.h5t.create(h5py.h5t.COMPOUND, 24)
+        rec.insert(b"n", 0, h5py.h5t.STD_I64LE)
+        rec.insert(b"z", 8, h5py.h5t.COMPLEX_IEEE_F64LE)
+        d = h5py.h5d.create(h.id, b"rec", rec, h5py.h5s.create_simple((3,)))
+        a = np.array([(1, 1j), (2, 2 + 2j), (3, 3)], dtype=[("n", "i8"), ("z", "c16")])
+        d.write(h5py.h5s.ALL, h5py.h5s.ALL, a, rec)
+    with neoh5.File(q) as f:
+        ok(np.array_equal(f["le"][()], z) and np.array_equal(f["be"][()], z.astype("c8")), "complex: both byte orders written by libhdf5")
+        ok(np.array_equal(f["rec"][()]["z"], a["z"]) and list(f["rec"][()]["n"]) == [1, 2, 3], "complex: in a record")
+    longdouble()
+
+
+def longdouble():
+    v = np.array([1.5, -2.25, 1 / 3, 1e300, 0, np.inf, -np.inf], dtype=np.longdouble)
+    if v.itemsize > 8:
+        with h5py.File(path("ld_h5.h5"), "w") as h:
+            h["v"] = v
+            h["be"] = v.astype(v.dtype.newbyteorder(">"))
+        with neoh5.File(path("ld_h5.h5")) as f:
+            ok(np.array_equal(f["v"][()], v.astype("f8")) and np.array_equal(f["be"][()], v.astype("f8")), "long double: written by libhdf5")
+        with neoh5.File(path("ld_new.h5"), "w") as f:
+            f["v"] = v.astype("f8")
+            f.create_dataset("w", shape=v.shape, dtype=np.longdouble)[...] = v.astype("f8")
+        with h5py.File(path("ld_new.h5"), "r") as h:
+            ok(h["w"].dtype.itemsize == v.itemsize and np.array_equal(h["w"][()], v.astype("f8")), "long double: read by libhdf5")
+    p = path("index_latest.h5")
+    x = np.arange(60 * 50).reshape(60, 50)
+    kinds = dict(single=((60, 50), None), fixed=((7, 9), None), extensible=((7, 9), (None, 50)), btree=((7, 9), (None, None)))
+    with h5py.File(p, "w", libver="latest") as h:
+        for k, (c, m) in kinds.items():
+            h.create_dataset(k, data=x, chunks=c, maxshape=m, compression="gzip", shuffle=True)
+    with neoh5.File(p) as f:
+        ok(all(np.array_equal(f[k][()], x) for k in kinds), "filtered chunks in every index of the newest format")
+
+
 attributes()
 filters()
 links()
+numbers()
 print("\n%d failure(s)" % len(fails))
 sys.exit(1 if fails else 0)

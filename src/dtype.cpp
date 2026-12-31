@@ -73,6 +73,18 @@ TypeP mklongdouble() {
     t->signpos = x87 ? 79 : 127;
     return t;
 }
+TypeP mkcomplex(const TypeP& part) {
+    if (part->cls != T_FLOAT) {
+        fail("the parts of a complex number must be floating-point numbers");
+    }
+    TypeP t(new Type());
+    t->cls = T_COMPLEX;
+    t->base = clone(part);
+    t->size = 2 * part->size;
+    t->be = part->be;
+    t->prec = (u16)(8 * t->size);
+    return t;
+}
 TypeP mkstr(size_t n, bool vlen, u8 pad, u8 cset) {
     TypeP t(new Type());
     t->cls = T_STRING;
@@ -192,6 +204,8 @@ TypeP nativeOf(const TypeP& t) {
                     std::reverse(c->evals[i].begin(), c->evals[i].end());
                 }
             return c;
+        case T_COMPLEX:
+            return mkcomplex(nativeOf(t->base));
         case T_ARRAY:
         case T_VLEN:
             c->base = nativeOf(t->base);
@@ -201,9 +215,9 @@ TypeP nativeOf(const TypeP& t) {
             size_t off = 0, maxal = 1;
             for (size_t i = 0; i < c->fields.size(); i++) {
                 TypeP ft = nativeOf(t->fields[i].type);
-                size_t al = ft->size;
+                size_t al;
                 const Type* b = ft.get();
-                while (b->cls == T_ARRAY) {
+                while (b->cls == T_ARRAY || b->cls == T_COMPLEX) {
                     b = b->base.get();
                 }
                 al = (b->cls == T_COMPOUND || b->cls == T_STRING || b->cls == T_OPAQUE) ? 1 : b->size;
@@ -271,6 +285,7 @@ bool same(const Type& a, const Type& b) {
         case T_ARRAY:
             return a.adims == b.adims && same(*a.base, *b.base);
         case T_VLEN:
+        case T_COMPLEX:
             return same(*a.base, *b.base);
         default:
             return true;
@@ -278,7 +293,7 @@ bool same(const Type& a, const Type& b) {
 }
 
 std::string Type::desc() const {
-    static const char* nm[] = {"int", "float", "time", "string", "bitfield", "opaque", "compound", "reference", "enum", "vlen", "array"};
+    static const char* nm[] = {"int", "float", "time", "string", "bitfield", "opaque", "compound", "reference", "enum", "vlen", "array", "complex"};
     char b[64];
     snprintf(b, sizeof(b), "%s%s%zu%s", (cls == T_INT && !sign) ? "u" : "", nm[cls], size, be ? "be" : "");
     std::string s = b;
@@ -477,6 +492,16 @@ TypeP decodeType(Rd& r, File* f) {
             }
             break;
         }
+        case T_COMPLEX:
+            if (!(bf & 1) || ((bf >> 1) & 3)) {
+                fail("unsupported form of complex numbers");      /* only a + bi with equal parts is defined */
+            }
+            t->base = decodeType(r, f);
+            if (t->base->cls != T_FLOAT || t->size != 2 * t->base->size) {
+                fail("bad complex number datatype");
+            }
+            t->be = t->base->be;
+            break;
         default:
             fail("unsupported datatype class %d", t->cls);
     }
@@ -512,6 +537,8 @@ void encodeType(Wr& w, const Type& t) {
     int ver = 1;
     if (t.cls == T_COMPOUND || t.cls == T_ENUM || t.cls == T_ARRAY) {
         ver = 3;
+    } else if (t.cls == T_COMPLEX) {
+        ver = 5;
     }
     u32 bf = 0;
     int cls = t.cls;
@@ -544,6 +571,9 @@ void encodeType(Wr& w, const Type& t) {
             break;
         case T_REF:
             bf = t.rtype;
+            break;
+        case T_COMPLEX:
+            bf = 1;                  // two parts of one type, in rectangular form
             break;
         case T_VLEN:
             bf = 0;
@@ -602,6 +632,7 @@ void encodeType(Wr& w, const Type& t) {
             }
             break;
         case T_VLEN:
+        case T_COMPLEX:
             encodeType(w, *t.base);
             break;
         case T_ARRAY:
@@ -1013,7 +1044,33 @@ static bool isnum(const Type& t) {
     return t.cls == T_INT || t.cls == T_FLOAT || t.cls == T_BITS || (t.cls == T_ENUM);
 }
 
+/* a record that holds a complex number: two numbers whose names begin with r and i */
+static bool isPair(const Type& t) {
+    return t.cls == T_COMPOUND && t.fields.size() == 2 && isnum(*t.fields[0].type) && isnum(*t.fields[1].type)
+           && (t.fields[0].name[0] | 32) == 'r' && (t.fields[1].name[0] | 32) == 'i';
+}
+/* the type and offset of a number's real (k = 0) or imaginary part; null: it has none */
+static const Type* partOf(const Type& t, int k, size_t& off) {
+    if (t.cls == T_COMPLEX) {
+        off = k * t.base->size;
+        return t.base.get();
+    }
+    if (t.cls == T_COMPOUND) {
+        off = t.fields[k].off;
+        return t.fields[k].type.get();
+    }
+    off = 0;
+    return k ? nullptr : &t;
+}
+
 bool convertible(const Type& a, const Type& b) {
+    if (a.cls == T_COMPLEX || b.cls == T_COMPLEX) {
+        size_t o;
+        auto good = [](const Type & t) {
+            return t.cls == T_COMPLEX || isnum(t) || isPair(t);
+        };
+        return good(a) && good(b) && convertible(*partOf(a, 0, o), *partOf(b, 0, o));
+    }
     if (isnum(a) && isnum(b)) {
         return (custom(a) ? customOk(a) : numidx(a) >= 0) && (custom(b) ? customOk(b) : numidx(b) >= 0);
     }
@@ -1185,6 +1242,23 @@ static void cvt(Ctx& c, const Type& st, const u8* s, size_t ss, const Type& dt, 
                 }
             } else {
                 strcopy(st, src ? src : (const u8*)"", slen, dt, o);
+            }
+        }
+        return;
+    }
+    if (st.cls == T_COMPLEX || dt.cls == T_COMPLEX) {
+        if (!convertible(st, dt)) {
+            fail("no conversion path %s -> %s", st.desc().c_str(), dt.desc().c_str());
+        }
+        for (int k = 0; k < 2; k++) {
+            size_t so, dof;
+            const Type* sp = partOf(st, k, so), *dp = partOf(dt, k, dof);
+            if (dp && sp) {
+                numconv(*sp, s + so, ss, *dp, d + dof, ds, n);
+            } else if (dp) {                             // a real number: no imaginary part
+                for (size_t i = 0; i < n; i++) {
+                    memset(d + dof + i * ds, 0, dp->size);
+                }
             }
         }
         return;

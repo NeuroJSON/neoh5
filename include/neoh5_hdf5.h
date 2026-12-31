@@ -124,7 +124,7 @@ typedef enum { H5S_SEL_ERROR = -1, H5S_SEL_NONE = 0, H5S_SEL_POINTS = 1, H5S_SEL
 /* ------------------------------------------------------------- H5T */
 typedef enum { H5T_NO_CLASS = -1, H5T_INTEGER = 0, H5T_FLOAT = 1, H5T_TIME = 2, H5T_STRING = 3,
                H5T_BITFIELD = 4, H5T_OPAQUE = 5, H5T_COMPOUND = 6, H5T_REFERENCE = 7, H5T_ENUM = 8,
-               H5T_VLEN = 9, H5T_ARRAY = 10, H5T_NCLASSES
+               H5T_VLEN = 9, H5T_ARRAY = 10, H5T_COMPLEX = 11, H5T_NCLASSES
              } H5T_class_t;
 typedef enum { H5T_ORDER_ERROR = -1, H5T_ORDER_LE = 0, H5T_ORDER_BE = 1, H5T_ORDER_VAX = 2,
                H5T_ORDER_MIXED = 3, H5T_ORDER_NONE = 4
@@ -807,6 +807,7 @@ typedef herr_t (*H5E_walk2_t)(unsigned n, const H5E_error2_t* err_desc, void* cl
 #define H5Tset_size neoh5_H5Tset_size
 #define H5Tset_strpad neoh5_H5Tset_strpad
 #define H5Tset_tag neoh5_H5Tset_tag
+#define H5Tcomplex_create neoh5_H5Tcomplex_create
 #define H5Tvlen_create neoh5_H5Tvlen_create
 #define H5Zfilter_avail neoh5_H5Zfilter_avail
 #define H5Zget_filter_info neoh5_H5Zget_filter_info
@@ -1004,6 +1005,7 @@ NH5API int H5Tget_array_ndims(hid_t type_id);
 NH5API int H5Tget_array_dims2(hid_t type_id, hsize_t dims[]);
 NH5API int H5Tget_array_dims1(hid_t type_id, hsize_t dims[], int perm[]);
 NH5API hid_t H5Tvlen_create(hid_t base_id);
+NH5API hid_t H5Tcomplex_create(hid_t base_id);          /* from the HDF5 2.0 API */
 NH5API hid_t H5Tget_super(hid_t type);
 NH5API hid_t H5Tget_native_type(hid_t type_id, H5T_direction_t direction);
 NH5API herr_t H5Tcommit2(hid_t loc_id, const char* name, hid_t type_id, hid_t lcpl_id, hid_t tcpl_id, hid_t tapl_id);
