@@ -1645,6 +1645,62 @@ void Dataset::flush() {
     idirty = false;
 }
 
+/* before the extent becomes nd: the fill value for the elements that go but whose chunk stays, so
+ * that they do not come back when the dataset grows again */
+void Dataset::fillOutside(const std::vector<u64>& nd) {
+    const int r = space.rank();
+    const TypeP mt = memLayout(ftype);
+    Bytes one(mt->size, 0);
+    if (!fill.empty()) {
+        Conv c;
+        c.f = node->f;
+        c.srcfile = true;
+        c.run(*ftype, fill.data(), *mt, one.data(), 1);
+    }
+    std::vector<std::vector<u64> > stay;
+    for (auto it = chunks.begin(); it != chunks.end(); ++it) {
+        bool in = true, cut = false;
+        for (int d = 0; d < r; d++) {
+            const u64 lo = it->first[d] * st.cdims[d];
+            in &= lo < nd[d];
+            cut |= nd[d] < std::min(lo + st.cdims[d], space.dims[d]);
+        }
+        if (in && cut) {
+            stay.push_back(it->first);
+        }
+    }
+    Bytes buf;
+    for (const std::vector<u64>& sc : stay) {
+        for (int k = 0; k < r; k++) {             // the slab past the new end of dimension k
+            Slab b;
+            b.op = OP_SET;
+            u64 n = 1;
+            for (int d = 0; d < r; d++) {
+                const u64 lo = sc[d] * st.cdims[d], end = std::min(lo + st.cdims[d], space.dims[d]);
+                const u64 from = d == k ? std::max(lo, nd[d]) : lo;
+                b.start.push_back(from);
+                b.block.push_back(end > from ? end - from : 0);
+                b.stride.push_back(1);
+                b.count.push_back(1);
+                n *= b.block[d];
+            }
+            if (!n) {
+                continue;
+            }
+            Shape fs = space, ms;
+            fs.sel = SEL_HYPER;
+            fs.slabs.assign(1, b);
+            ms.dims.assign(1, n);
+            ms.maxdims = ms.dims;
+            while (buf.size() < n * one.size()) {
+                buf.insert(buf.end(), one.begin(), one.end());
+            }
+            write(*mt, fs, ms, buf.data());
+        }
+    }
+    reclaim(*mt, one.data(), 1);
+}
+
 void Dataset::extend(const std::vector<u64>& nd) {
     if (nd.size() != space.dims.size()) {
         fail("rank mismatch in extent change");
@@ -1674,6 +1730,9 @@ void Dataset::extend(const std::vector<u64>& nd) {
     bool shrink = false;
     for (size_t d = 0; d < nd.size(); d++) {
         shrink |= nd[d] < space.dims[d];
+    }
+    if (shrink) {
+        fillOutside(nd);
     }
     space.dims = nd;
     if (shrink) {

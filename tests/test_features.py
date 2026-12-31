@@ -606,11 +606,30 @@ def shared():
     ok(h5dump_ok(p), "h5dump")
 
 
+def extents():
+    print("== shrinking and growing again")
+    p = path("extent.h5")
+    for kw in ({}, dict(fillvalue=-1.5), dict(compression=4, fillvalue=2)):
+        res = []
+        for lib in (h5py, neoh5):
+            with lib.File(p, "w") as f:
+                d = f.create_dataset("x", data=np.arange(130.).reshape(10, 13), chunks=(4, 5), maxshape=(None, None), **kw)
+                d.resize((6, 13))
+                d.resize((6, 7))
+                d.resize((11, 14))
+                d[10, 3] = 7
+                res.append(d[()])
+            with h5py.File(p, "r") as f:
+                res.append(f["x"][()])
+        ok(all(np.array_equal(r, res[0]) for r in res), "elements that come back have the fill value %s" % (kw or ""))
+
+
 attributes()
 filters()
 links()
 numbers()
 virtual()
 shared()
+extents()
 print("\n%d failure(s)" % len(fails))
 sys.exit(1 if fails else 0)

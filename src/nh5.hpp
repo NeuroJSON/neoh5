@@ -498,6 +498,7 @@ struct Dataset {
     void read(const Type& mt, const Shape& fsel, const Shape& msel, void* buf);
     void write(const Type& mt, const Shape& fsel, const Shape& msel, const void* buf);
     void extend(const std::vector<u64>& nd);
+    void fillOutside(const std::vector<u64>& nd);
     void flush();               // write back chunk index / messages
     u64 storageSize();
     u64 chunkBytes() const;
