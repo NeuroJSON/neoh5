@@ -803,11 +803,6 @@ static hid_t newDataset(hid_t loc, const char* name, hid_t tid, hid_t sid, hid_t
     TypeP t = typeOf(tid);
     Shape sp = extentOf(space(sid));
     DCreate opt = dcOf(plOf(dcpl));
-    for (size_t i = 0; i < opt.filters.size(); i++) {      // set_local for shuffle
-        if (opt.filters[i].id == 2 && opt.filters[i].cd.empty()) {
-            opt.filters[i].cd.push_back((u32)fileLayout(t)->size);
-        }
-    }
     if (opt.layout != 2) {
         for (size_t d = 0; d < sp.maxdims.size(); d++)
             if (sp.maxdims[d] != sp.dims[d]) {
@@ -3250,6 +3245,7 @@ static NodeP copyNode(File* sf, NodeP src, File* df, unsigned flags, std::map<u6
             opt.layout = d->st.cls;
             opt.chunk = d->st.cdims;
             opt.filters = d->filters;
+            opt.rawfilters = true;
             if (d->fillset && !d->fill.empty()) {
                 opt.fill = d->fill;
                 opt.filltype = d->ftype;
@@ -3277,7 +3273,7 @@ static NodeP copyNode(File* sf, NodeP src, File* df, unsigned flags, std::map<u6
                         Chunk k;
                         k.addr = df->alloc(b.size());
                         k.size = b.size();
-                        k.mask = c->second.mask;
+                        k.mask = d->chunkMask(c->first, c->second);
                         df->write(k.addr, b.data(), b.size());
                         nd->chunks[c->first] = k;
                     }
@@ -4152,6 +4148,9 @@ herr_t H5Pset_nbit(hid_t id) {
 }
 herr_t H5Pset_scaleoffset(hid_t id, H5Z_SO_scale_type_t t, int f) {
     H5_TRY
+    if (f < 0 || (t != H5Z_SO_FLOAT_DSCALE && t != H5Z_SO_INT)) {
+        fail("invalid scale-offset method or factor");
+    }
     unsigned cd[2] = {(unsigned)t, (unsigned)f};
     addFilter(plMut(id), 6, H5Z_FLAG_OPTIONAL, 2, cd);
     return 0;
@@ -4159,6 +4158,9 @@ herr_t H5Pset_scaleoffset(hid_t id, H5Z_SO_scale_type_t t, int f) {
 }
 herr_t H5Pset_szip(hid_t id, unsigned mask, unsigned ppb) {
     H5_TRY
+    if (!filterAvail(4)) {
+        fail("the SZIP filter is not available");
+    }
     unsigned cd[2] = {mask, ppb};
     addFilter(plMut(id), 4, H5Z_FLAG_OPTIONAL, 2, cd);
     return 0;
@@ -4192,6 +4194,8 @@ static const char* filterName(const Filter& f) {
             return "nbit";
         case 6:
             return "scaleoffset";
+        case F_LZF:
+            return "lzf";
         default:
             return "";
     }

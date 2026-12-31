@@ -97,7 +97,7 @@ static FilterFn userFilter(u16 id) {
     return nullptr;
 }
 bool filterAvail(u16 id) {
-    return id == 1 || id == 2 || id == 3 || userFilter(id) != nullptr;
+    return id == 1 || id == 2 || id == 3 || builtinFilter(id) || userFilter(id) != nullptr;
 }
 #ifdef NEOH5_EXTERNAL_DEFLATE
 static void inflateTo(const Bytes& in, Bytes& out, size_t expect) {
@@ -254,6 +254,10 @@ void unfilter(const std::vector<Filter>& fl, u32 mask, Bytes& buf, size_t expect
                 FilterFn fn = userFilter(f.id);
                 /* "optional" lets a writer leave the filter out, and it records that in the chunk's
                    mask: a chunk that went through the filter can't be read without it */
+                if (!fn && builtinFilter(f.id)) {
+                    decodeBuiltin(f, buf, i == 0 ? expect : 0);
+                    break;
+                }
                 if (!fn) {
                     fail("filter %u (%s) is not available", f.id, filterName(f));
                 }
@@ -320,7 +324,7 @@ void applyFilters(const std::vector<Filter>& fl, Bytes& buf, u32& mask, size_t e
             default: {
                 FilterFn fn = userFilter(f.id);
                 if (!fn) {
-                    ok = false;
+                    ok = builtinFilter(f.id) && encodeBuiltin(f, buf);
                     break;
                 }
                 size_t bs = buf.size();
@@ -601,6 +605,30 @@ u64 Dataset::chunkBytes() const {
         n *= st.cdims[i];
     }
     return n;
+}
+
+u32 Dataset::chunkMask(const std::vector<u64>& sc, const Chunk& c) const {
+    if (st.lflags & 1)
+        for (size_t d = 0; d < sc.size(); d++)
+            if ((sc[d] + 1) * st.cdims[d] > space.dims[d]) {
+                return ~0u;
+            }
+    return c.mask;
+}
+
+void Dataset::filterEdges() {
+    if (!(st.lflags & 1)) {
+        return;
+    }
+    for (auto it = chunks.begin(); it != chunks.end(); ++it) {
+        u32 m = chunkMask(it->first, it->second);
+        if (m != it->second.mask) {
+            it->second.mask = m;
+            it->second.size = chunkBytes();
+        }
+    }
+    st.lflags &= ~1;
+    idirty = true;
 }
 
 /* ---------------------------------------------------------------- chunk indices */
@@ -1226,17 +1254,14 @@ void Dataset::read(const Type& mt, const Shape& fsel, const Shape& msel, void* v
             return nullptr;
         }
         const Chunk& c = it->second;
-        bool edge = false;
-        for (int d = 0; d < r; d++) {
-            edge |= (sc[d] + 1) * st.cdims[d] > space.dims[d];
-        }
-        if (filters.empty() || (edge && (st.lflags & 1))) {
+        const u32 mask = chunkMask(sc, c);
+        if (filters.empty() || mask == ~0u) {
             return f->view(c.addr, (size_t)cbytes, tmp);
         }
         Bytes raw;
         const u8* p = f->view(c.addr, (size_t)c.size, raw);
         tmp.assign(p, p + c.size);
-        unfilter(filters, c.mask, tmp, (size_t)cbytes);
+        unfilter(filters, mask, tmp, (size_t)cbytes);
         return tmp.data();
     };
     std::vector<std::vector<u64> > tasks;
@@ -1460,8 +1485,8 @@ void Dataset::write(const Type& mt, const Shape& fsel, const Shape& msel, const 
     }
 
     loadChunks();
-    if ((st.lflags & 1) && st.idx != 2) {
-        fail("writing datasets with unfiltered partial edge chunks is not supported");
+    if (st.idx != 2) {
+        filterEdges();
     }
     u64 cbytes = chunkBytes(), cel = cbytes / fs;
     // pieces per chunk (general and box selections alike)
@@ -1603,6 +1628,9 @@ void Dataset::extend(const std::vector<u64>& nd) {
         return;
     }
     loadChunks();
+    if (st.idx != 2 && nd != space.dims) {
+        filterEdges();
+    }
     if (st.idx == 2 || st.idx == 3) {    // fixed-size indices: keep data, index stays valid
         for (size_t d = 0; d < nd.size(); d++)
             if (nd[d] > space.dims[d] && space.maxdims[d] == UNDEF) {
@@ -1731,6 +1759,19 @@ DatasetP createDataset(File* f, const TypeP& mtype, const Shape& sp, const DCrea
     for (size_t i = 0; i < fill.size(); i++) {
         hasfill |= fill[i] != 0;
     }
+    std::vector<Filter> filters = opt.filters;
+    u64 nelem = 1;
+    for (size_t d = 0; d < st.cdims.size(); d++) {
+        nelem *= st.cdims[d];
+    }
+    for (size_t i = 0; i < filters.size(); i++) {
+        if (!(filters[i].flags & 1) && !filterAvail(filters[i].id)) {
+            fail("filter %u (%s) is not available", filters[i].id, filterName(filters[i]));
+        }
+        if (!opt.rawfilters) {
+            filterParams(filters[i], *ft, nelem, fill);
+        }
+    }
     if (layout == 0 && hasfill)
         for (u64 i = 0; i < sp.npoints(); i++) {
             memcpy(&st.inl[(size_t)(i * ft->size)], fill.data(), ft->size);
@@ -1774,7 +1815,7 @@ DatasetP createDataset(File* f, const TypeP& mtype, const Shape& sp, const DCrea
     Bytes sb = encodeShape(s);
     Bytes fb = encodeFill(layout == 2 ? 3 : 1, opt.fillt, !fill.empty(), fill);
     Bytes lb = encodeLayout(st);
-    Bytes pb = opt.filters.empty() ? Bytes() : encodeFilters(opt.filters);
+    Bytes pb = filters.empty() ? Bytes() : encodeFilters(filters);
     size_t need = sb.size() + tb.size() + fb.size() + lb.size() + pb.size() + 5 * 6 + 96;
     out = f->newNode(need);
     out->add(M_SPACE, sb, 0);

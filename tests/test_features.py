@@ -137,17 +137,166 @@ def attributes():
 
 def filters():
     print("== filters")
+    from h5py import h5d, h5p, h5s, h5t, h5z
     noise = rng.integers(-2**31, 2**31 - 1, 5000).astype("i4")
+
+    def lowlevel(h, name, ftype, data, setup, chunk=None, fill=None, mtype=None):
+        pl = h5p.create(h5p.DATASET_CREATE)
+        pl.set_chunk(chunk or tuple(max(1, n // 3) for n in data.shape))
+        setup(pl)
+        if fill is not None:
+            pl.set_fill_value(np.array(fill))
+        d = h5d.create(h.id, name.encode(), ftype, h5s.create_simple(data.shape), pl)
+        d.write(h5s.ALL, h5s.ALL, data, mtype=mtype)
+
     q = path("filter_unknown.h5")
     with h5py.File(q, "w") as h:
-        for name, data in (("noise", noise), ("smooth", np.arange(5000, dtype="i4"))):
-            pl = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
-            pl.set_chunk((500,))
-            pl.set_szip(h5py.h5z.SZIP_NN_OPTION_MASK, 16)
-            d = h5py.h5d.create(h.id, name.encode(), h5py.h5t.STD_I32LE, h5py.h5s.create_simple(data.shape), pl)
-            d.write(h5py.h5s.ALL, h5py.h5s.ALL, data)
+        lowlevel(h, "x", h5t.STD_I32LE, np.arange(5000, dtype="i4"), lambda pl: pl.set_szip(h5z.SZIP_NN_OPTION_MASK, 16), (500,))
     with neoh5.File(q) as f:
-        refused("a filter that isn't there is an error", lambda: f["smooth"][()], "filter 4 (szip) is not available")
+        refused("a filter that isn't there is an error", lambda: f["x"][()], "filter 4 (szip) is not available")
+
+    def bits(size, prec, off=0, sign=True, be=False):
+        t = {(4, True): h5t.STD_I32LE, (4, False): h5t.STD_U32LE, (2, True): h5t.STD_I16LE, (8, True): h5t.STD_I64LE,
+             (2, False): h5t.STD_U16LE}[size, sign].copy()
+        t.set_precision(prec)
+        t.set_offset(off)
+        if be:
+            t.set_order(h5t.ORDER_BE)
+        return t
+
+    ints = {"i1": np.arange(-60, 60, dtype="i1"), "u1": np.arange(200, dtype="u1"), "i2": rng.integers(-300, 90, 700).astype("i2"),
+            "u2": rng.integers(65000, 65536, 700).astype("u2"), "i4": rng.integers(-9, 9, (40, 30)).astype("i4"), "i4noise": noise,
+            "u4": rng.integers(2**31, 2**31 + 99, 500).astype("u4"), "i8": -2**62 + rng.integers(0, 1000, 500),
+            "i8ends": np.array([-2**63, 2**63 - 1, 0, 5, -1]), "u8": np.arange(2**64 - 300, 2**64 - 1, dtype="u8"),
+            "const": np.full(100, -4, "i4"), "zero": np.zeros(100, "i2")}
+    reals = {"f4": rng.standard_normal(900).astype("f4") * 100, "f8": rng.standard_normal((50, 20)) * 1e4,
+             "f8huge": np.array([1e300, -1e300, 1, 0]), "f8const": np.full(50, 2.5)}
+    small = {"small4": np.arange(-1500, 1500, dtype="i4") % 1000 - 500}
+    # ---- libhdf5 writes, NeoH5 reads
+    q = path("filter_h5.h5")
+    with h5py.File(q, "w") as h:
+        for k, a in ints.items():
+            for be in (0, 1):
+                b = a.astype(a.dtype.newbyteorder(">")) if be else a
+                h.create_dataset("so/%s_%d" % (k, be), data=b, chunks=tuple(max(1, n // 3) for n in a.shape), scaleoffset=0)
+                h.create_dataset("lzf/%s_%d" % (k, be), data=b, chunks=tuple(max(1, n // 3) for n in a.shape), compression="lzf",
+                                 shuffle=bool(be))
+        h.create_dataset("so/fill", data=ints["i4"], chunks=(9, 9), scaleoffset=0, fillvalue=3)
+        h.create_dataset("so/fillbe", data=ints["i4"].astype(">i4"), chunks=(9, 9), scaleoffset=0, fillvalue=-3)
+        h.create_dataset("so/lossy", data=ints["i2"], chunks=(90,), scaleoffset=5)
+        h.create_dataset("so/gz", data=ints["i4"], chunks=(9, 9), scaleoffset=0, compression="gzip", shuffle=True)
+        for k, a in reals.items():
+            for dig in (0, 2, 5):
+                h.create_dataset("so/%s_%d" % (k, dig), data=a, chunks=tuple(max(1, n // 3) for n in a.shape), scaleoffset=dig)
+        a = small["small4"]
+        nb = h["so"].create_group("nb")
+        for size, prec, off, sign, be in [(4, 20, 0, True, False), (4, 20, 0, True, True), (4, 21, 7, True, False), (4, 21, 7, True, True),
+                                          (4, 32, 0, True, False), (2, 11, 3, True, False), (8, 40, 9, True, True), (4, 19, 4, False, False)]:
+            t = bits(size, prec, off, sign, be)
+            nm = "n%d_%d_%d_%d%d" % (size, prec, off, sign, be)
+            for flt in (0, 1):
+                lowlevel(nb, nm + "_%d" % flt, t, a if sign else np.abs(a), (lambda pl: pl.set_filter(h5z.FILTER_NBIT, h5z.FLAG_OPTIONAL)) if flt else (lambda pl: None))
+        c = h5t.create(h5t.COMPOUND, 16)
+        c.insert(b"a", 0, bits(4, 18, 3))
+        c.insert(b"b", 4, h5t.IEEE_F32BE)
+        c.insert(b"v", 8, h5t.array_create(bits(2, 9, 0, False), (3,)))
+        m = np.dtype({"names": ["a", "b", "v"], "formats": ["i4", "f4", ("i4", 3)]})
+        x = np.zeros(200, m)
+        x["a"], x["b"], x["v"] = np.arange(200) - 100, np.linspace(-1, 1, 200), rng.integers(0, 511, (200, 3))
+        lowlevel(nb, "record", c, x, lambda pl: pl.set_filter(h5z.FILTER_NBIT, h5z.FLAG_OPTIONAL))
+
+    def compare(q, tag):
+        bad = []
+        with h5py.File(q, "r") as h, neoh5.File(q) as f:
+            names = []
+            h.visititems(lambda n, o: names.append(n) if isinstance(o, h5py.Dataset) else None)
+            for n in names:
+                try:
+                    a, b = h[n][()], f[n][()]
+                    good = all(np.array_equal(a[k], b[k]) for k in a.dtype.names) if a.dtype.names else np.array_equal(
+                        a, b, equal_nan=a.dtype.kind == "f")
+                    if not good:
+                        bad.append(n)
+                except Exception as e:
+                    bad.append("%s: %s" % (n, str(e)[:80]))
+        ok(len(names) > 0 and not bad, "%s (%d datasets)%s" % (tag, len(names), " " + "; ".join(bad[:6]) if bad else ""))
+
+    compare(q, "N-bit, scale-offset and LZF chunks of libhdf5")
+    # ---- NeoH5 writes, libhdf5 reads
+    q = path("filter_neo.h5")
+    want = {}
+    with neoh5.File(q, "w") as f:
+        def put(name, a, **kw):
+            want[name] = a
+            return f.create_dataset(name, data=a, chunks=tuple(max(1, n // 3) for n in a.shape), **kw)
+        for k, a in ints.items():
+            put("so/" + k, a, scaleoffset=0)
+            put("lzf/" + k, a, compression="lzf")
+            put("nbit/" + k, a, nbit=True)
+        put("so/fill", ints["i4"], scaleoffset=0, fillvalue=3)
+        put("so/gz", ints["i4"], scaleoffset=0, compression=5, shuffle=True, fletcher32=True)
+        put("lzf/shuffle", np.arange(9000, dtype="i4"), compression="lzf", shuffle=True, fletcher32=True)
+        put("lzf/zeros", np.zeros((300, 400)), compression="lzf")
+        put("lzf/text", np.frombuffer(b"the quick brown fox jumps over the lazy dog. " * 500, "u1"), compression="lzf")
+        for k, a in reals.items():
+            for dig in (0, 3):
+                put("so/%s_%d" % (k, dig), a, scaleoffset=dig)
+        put("so/nan", np.array([1, np.nan, 2, np.inf]), scaleoffset=2)
+        refused("scale-offset of strings is refused", lambda: put("so/str", np.array([b"ab", b"c"]), scaleoffset=0), "works on integers")
+        want.pop("so/str")
+    compare(q, "the same written by NeoH5, read by both")
+    with h5py.File(q, "r") as h:
+        bad = []
+        for n, a in want.items():
+            tol = 0
+            if n[:4] == "so/f" and a.dtype.kind == "f":
+                tol = 10.0 ** -int(n[-1]) * 0.51 + np.abs(a).max() * (4e-7 if a.dtype == "f4" else 1e-15)
+            b = h[n][()]
+            if not (np.array_equal(a, b, equal_nan=a.dtype.kind == "f") or (tol and np.abs(a - b).max() <= tol)):
+                bad.append(n)
+        ok(not bad, "the values come back" + (" " + " ".join(bad) if bad else ""))
+        small_enough = h["so/i4"].id.get_storage_size() < ints["i4"].nbytes / 3 and h["lzf/text"].id.get_storage_size() < 2500
+        ok(small_enough, "the data is stored packed")
+    ok(h5dump_ok(q, "-g", "/so") and h5dump_ok(q, "-g", "/nbit"), "h5dump reads them")
+    # ---- NeoH5 changes libhdf5's chunks
+    q = path("filter_h5.h5")
+    with neoh5.File(q, "r+") as f:
+        f["so/i4_0"][3:7, 5:9] = 8
+        f["so/i4_1"][3:7, 5:9] = -8
+        f["lzf/i4_0"][3:7, 5:9] = 8
+        f["so/nb/n4_21_7_11_1"][10:20] = -400
+        f["so/nb/n4_21_7_11_1"][20:22] = 9999999        # clamped to 21 bits
+    with h5py.File(q, "r") as h:
+        a = ints["i4"].copy()
+        a[3:7, 5:9] = 8
+        ok(np.array_equal(h["so/i4_0"][()], a) and np.array_equal(h["lzf/i4_0"][()], a), "libhdf5 reads changed chunks")
+        a[3:7, 5:9] = -8
+        ok(np.array_equal(h["so/i4_1"][()], a), "of big-endian integers too")
+        a = small["small4"].copy()
+        a[10:20] = -400
+        a[20:22] = 2**20 - 1
+        ok(np.array_equal(h["so/nb/n4_21_7_11_1"][()], a), "of 21-bit integers too")
+    # ---- damaged chunks end in an error or in wrong values, never in a crash
+    raw = open(path("filter_neo.h5"), "rb").read()
+    q = path("filter_bad.h5")
+    done = 0
+    for k in range(120):
+        b = bytearray(raw)
+        for _ in range(12):
+            b[rng.integers(2000, len(b))] = rng.integers(0, 256)
+        open(q, "wb").write(b)
+        try:
+            with neoh5.File(q) as f:
+                for g in ("so", "lzf", "nbit"):
+                    for n in f[g].keys():
+                        try:
+                            f[g + "/" + n][()]
+                        except neoh5.NeoH5Error:
+                            pass
+        except (neoh5.NeoH5Error, UnicodeError):
+            pass
+        done += 1
+    ok(done == 120, "damaged files are survived")
 
 
 attributes()

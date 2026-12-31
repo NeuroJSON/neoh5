@@ -125,6 +125,7 @@ static TypeP predef(nh5_t id) {
         t[9] = mkfloat(4);
         t[10] = mkfloat(8);
         t[11] = mkstr(0, true, 0, 1);
+        t[12] = mklongdouble();
         for (int k = 0; k < 4; k++) {            // bitfields 8..64
             t[13 + k] = mkint(1 << k, false);
             t[13 + k]->cls = T_BITS;
@@ -556,7 +557,7 @@ nh5_t nh5_type_int(int bytes, int is_signed) {
 }
 nh5_t nh5_type_float(int bytes) {
     NH5_TRY
-    return newType(mkfloat(bytes));
+    return newType(bytes > 8 && bytes == (int)sizeof(long double) ? mklongdouble() : mkfloat(bytes));
     NH5_CATCH("nh5_type_float", -1)
 }
 nh5_t nh5_type_string(size_t len, int utf8) {
@@ -763,11 +764,20 @@ nh5_t nh5_create(nh5_t loc, const char* path, nh5_t type, int rank, const uint64
         if (o->chunk) {
             opt.chunk.assign(o->chunk, o->chunk + rank);
         }
+        if (o->nbit || o->scaleoffset) {       // these need the elements as they are: first
+            Filter fl;
+            fl.id = o->scaleoffset ? F_SCALEOFFSET : F_NBIT;
+            fl.flags = 1;
+            if (o->scaleoffset) {
+                fl.cd.push_back(t->cls == T_FLOAT ? 0 : 2);
+                fl.cd.push_back((u32)o->scale);
+            }
+            opt.filters.push_back(fl);
+        }
         if (o->shuffle) {
             Filter fl;
             fl.id = 2;
             fl.flags = 1;
-            fl.cd.push_back((u32)fileLayout(t)->size);
             opt.filters.push_back(fl);
         }
         if (o->deflate >= 0) {
@@ -775,6 +785,12 @@ nh5_t nh5_create(nh5_t loc, const char* path, nh5_t type, int rank, const uint64
             fl.id = 1;
             fl.flags = 1;
             fl.cd.push_back((u32)o->deflate);
+            opt.filters.push_back(fl);
+        }
+        if (o->lzf) {
+            Filter fl;
+            fl.id = F_LZF;
+            fl.flags = 1;
             opt.filters.push_back(fl);
         }
         if (o->fletcher32) {

@@ -65,6 +65,7 @@ enum { NH5_INT = 0, NH5_FLOAT = 1, NH5_TIME = 2, NH5_STRING = 3, NH5_BITS = 4,
 #define NH5_F32  ((nh5_t)0x30000000009LL)
 #define NH5_F64  ((nh5_t)0x3000000000ALL)
 #define NH5_STR  ((nh5_t)0x3000000000BLL)   /* variable-length UTF-8 string (char*) */
+#define NH5_LDBL ((nh5_t)0x3000000000CLL)   /* the platform's long double */
 
 typedef struct {
     int cls;            /* NH5_INT ... NH5_ARRAY */
@@ -86,6 +87,10 @@ typedef struct {
     int shuffle;                /* byte shuffle before deflate */
     int fletcher32;             /* checksum chunks */
     const void* fill;           /* one element of the dataset's memory type, or NULL */
+    int lzf;                    /* LZF compression, faster than deflate */
+    int nbit;                   /* store only the significant bits of each number */
+    int scaleoffset;            /* store differences from each chunk's minimum in few bits: 1 on */
+    int scale;                  /* its decimal digits kept (floats) or bits, 0 as needed (integers) */
 } nh5_create_opts;
 
 typedef size_t (*nh5_filter_fn)(unsigned flags, size_t ncd, const unsigned* cd,

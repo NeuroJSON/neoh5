@@ -255,6 +255,7 @@ struct Type {
 
 TypeP mkint(int bytes, bool sign, bool be = false);
 TypeP mkfloat(int bytes, bool be = false);
+TypeP mklongdouble();                                // this platform's long double
 TypeP mkstr(size_t n, bool vlen, u8 pad = 0, u8 cset = 0);
 TypeP clone(const TypeP& t);
 bool same(const Type& a, const Type& b);            // structural equality
@@ -455,6 +456,8 @@ struct Dataset {
     void flush();               // write back chunk index / messages
     u64 storageSize();
     u64 chunkBytes() const;
+    u32 chunkMask(const std::vector<u64>& sc, const Chunk& c) const;   // the filters a chunk did not go through
+    void filterEdges();         // give up storing partial edge chunks unfiltered, before a change
 };
 typedef std::shared_ptr<Dataset> DatasetP;
 
@@ -466,6 +469,7 @@ struct DCreate {               // dataset creation options
     TypeP filltype;
     int alloct = 0, fillt = 2;
     bool track_times = false;
+    bool rawfilters = false;    // the filters' parameters are complete (a copy of a dataset)
 };
 DatasetP createDataset(File* f, const TypeP& mtype, const Shape& sp, const DCreate& opt, NodeP& out);
 
@@ -476,6 +480,11 @@ struct FilterDef {
     std::string name;
     FilterFn fn;
 };
+enum { F_NBIT = 5, F_SCALEOFFSET = 6, F_LZF = 32000 };
+bool builtinFilter(u16 id);                               // one of these three (filters.cpp)
+void filterParams(Filter& f, const Type& t, u64 nelem, const Bytes& fill);   // set those that depend on the dataset
+void decodeBuiltin(const Filter& f, Bytes& buf, size_t expect);
+bool encodeBuiltin(const Filter& f, Bytes& buf);          // false: did not shrink
 void registerFilter(u16 id, const char* name, FilterFn fn);
 bool filterAvail(u16 id);
 void unfilter(const std::vector<Filter>& fl, u32 mask, Bytes& buf, size_t expect);

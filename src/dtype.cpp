@@ -57,6 +57,22 @@ TypeP mkfloat(int bytes, bool be) {
     }
     return t;
 }
+TypeP mklongdouble() {
+    typedef std::numeric_limits<long double> L;
+    if (sizeof(long double) == 8 || L::max_exponent != 16384 || (L::digits != 64 && L::digits != 113)) {
+        return mkfloat(8, HOSTBE);
+    }
+    TypeP t = mkfloat(8, HOSTBE);
+    const bool x87 = L::digits == 64;          // 80 bits with a stored leading one; else IEEE's 128 bits
+    t->size = sizeof(long double);
+    t->prec = x87 ? 80 : 128;
+    t->norm = x87 ? 0 : 2;
+    t->epos = t->msize = x87 ? 64 : 112;
+    t->esize = 15;
+    t->ebias = 16383;
+    t->signpos = x87 ? 79 : 127;
+    return t;
+}
 TypeP mkstr(size_t n, bool vlen, u8 pad, u8 cset) {
     TypeP t(new Type());
     t->cls = T_STRING;
@@ -148,6 +164,8 @@ size_t Type::fileSize() const {
     return c->size;
 }
 
+static bool custom(const Type& t);
+
 TypeP nativeOf(const TypeP& t) {
     TypeP c(new Type(*t));
     c->locked = false;
@@ -158,8 +176,13 @@ TypeP nativeOf(const TypeP& t) {
         case T_FLOAT:
         case T_TIME:
             c->be = HOSTBE;
-            if (t->cls == T_FLOAT && t->size != 2 && t->size != 4 && t->size != 8) {
-                return mkfloat(8);
+            if (custom(*t) && t->cls == T_FLOAT) {
+                return mkfloat(8, HOSTBE);
+            }
+            if (custom(*t)) {            // all bits in use, the same number of bytes (rounded up)
+                const size_t sz = t->size;
+                c = mkint(sz <= 2 ? (int)sz : (sz <= 4 ? 4 : 8), t->sign, HOSTBE);
+                c->cls = t->cls;
             }
             return c;
         case T_ENUM:
@@ -219,7 +242,8 @@ bool same(const Type& a, const Type& b) {
         case T_BITS:
             return a.be == b.be && (a.cls == T_BITS || a.sign == b.sign) && a.prec == b.prec && a.bitoff == b.bitoff;
         case T_FLOAT:
-            return a.be == b.be && a.epos == b.epos && a.esize == b.esize && a.msize == b.msize && a.ebias == b.ebias;
+            return a.be == b.be && a.epos == b.epos && a.esize == b.esize && a.mpos == b.mpos && a.msize == b.msize
+                   && a.ebias == b.ebias && a.norm == b.norm && a.signpos == b.signpos;
         case T_STRING:
             return a.vstr == b.vstr && a.strpad == b.strpad && a.cset == b.cset;
         case T_OPAQUE:
@@ -728,13 +752,193 @@ static int numidx(const Type& t) {
     return -1;
 }
 
+/* Numbers with a layout of their own: integers that use only some of their bits, and floats
+ * other than the IEEE 16-, 32- and 64-bit ones (80-bit extended, 128-bit, bfloat16, ...). They
+ * are converted through 64-bit integers and doubles. */
+static const Type& numbase(const Type& t) {
+    return t.cls == T_ENUM ? *t.base : t;
+}
+static bool custom(const Type& t0) {
+    const Type& t = numbase(t0);
+    if (t.cls == T_INT || t.cls == T_BITS) {
+        return t.size <= 8 && t.prec && (t.prec < 8 * t.size || t.bitoff);
+    }
+    if (t.cls != T_FLOAT) {
+        return false;
+    }
+    const bool plain = t.norm == 2 && t.mpos == 0 && !t.bitoff;
+    return !(plain && ((t.size == 2 && t.esize == 5 && t.msize == 10 && t.epos == 10 && t.ebias == 15)
+                       || (t.size == 4 && t.esize == 8 && t.msize == 23 && t.epos == 23 && t.ebias == 127)
+                       || (t.size == 8 && t.esize == 11 && t.msize == 52 && t.epos == 52 && t.ebias == 1023)));
+}
+static bool customOk(const Type& t0) {
+    const Type& t = numbase(t0);
+    if (t.cls != T_FLOAT) {
+        return t.size <= 8 && (u64)t.bitoff + t.prec <= 8 * t.size;
+    }
+    const u64 bits = 8 * (u64)t.size;
+    return t.size <= 16 && t.norm != 1 && t.esize >= 2 && t.esize <= 15 && t.msize >= 1 && t.msize <= 112
+           && (u64)t.epos + t.esize <= bits && (u64)t.mpos + t.msize <= bits && t.signpos < bits;
+}
+
+/* n (up to 64) bits of a little-endian number, from bit pos */
+static u64 getbits(const u8* p, int pos, int n) {
+    u64 v = 0;
+    for (int i = 0; i < n;) {
+        int k = std::min(n - i, 8 - (pos + i) % 8);
+        v |= (u64)((p[(pos + i) / 8] >> ((pos + i) % 8)) & ((1u << k) - 1)) << i;
+        i += k;
+    }
+    return v;
+}
+static void setbits(u8* p, int pos, int n, u64 v) {      // into zeros
+    for (int i = 0; i < n;) {
+        int k = std::min(n - i, 8 - (pos + i) % 8);
+        p[(pos + i) / 8] |= (u8)(((v >> i) & ((1u << k) - 1)) << ((pos + i) % 8));
+        i += k;
+    }
+}
+
+static double unpackFloat(const Type& t, const u8* p) {
+    const u64 e = getbits(p, t.epos, t.esize), emax = (1ull << t.esize) - 1;
+    const bool explicit1 = t.norm == 0;                  // the leading one is stored
+    const int drop = std::max(0, t.msize - 64);          // more mantissa than 64 bits: a sticky bit
+    u64 m = getbits(p, t.mpos + drop, t.msize - drop);
+    if (drop) {
+        m |= getbits(p, t.mpos, drop) != 0;
+    }
+    double v;
+    if (e == emax) {
+        const u64 frac = explicit1 ? m & ~(1ull << (t.msize - drop - 1)) : m;
+        v = frac ? std::numeric_limits<double>::quiet_NaN() : std::numeric_limits<double>::infinity();
+    } else {
+        int ex = (int)(e ? e : 1) - (int)t.ebias - (t.msize - drop) + (explicit1 ? 1 : 0);
+        const u64 lead = explicit1 || !e ? 0 : 1;
+        if (t.msize - drop == 64 && lead) {              // room for the implied one
+            m = (m >> 1) | (m & 1) | (1ull << 63);
+            ex++;
+        } else if (lead) {
+            m |= 1ull << (t.msize - drop);
+        }
+        /* a result below the normal range is rounded once, by ldexp, from 53 bits or fewer */
+        v = std::ldexp((double)m, ex);
+    }
+    return getbits(p, t.signpos, 1) ? -v : v;
+}
+
+static void packFloat(const Type& t, double v, u8* p) {
+    const u64 emax = (1ull << t.esize) - 1;
+    const bool explicit1 = t.norm == 0;
+    const int frac = t.msize - (explicit1 ? 1 : 0);      // fraction bits
+    setbits(p, t.signpos, 1, std::signbit(v) ? 1 : 0);
+    u64 e = 0, m = 0;                                    // m: the fraction's top bits, at most 52
+    int mb = std::min(frac, 52);
+    bool one = true;
+    if (v != v) {
+        e = emax;
+        m = 1ull << (mb - 1);
+    } else if (std::isinf(v)) {
+        e = emax;
+    } else if (v == 0) {
+        one = false;
+    } else {
+        int ex;
+        const double a = std::frexp(std::fabs(v), &ex);  // a in [0.5, 1)
+        i64 be = (i64)ex - 1 + t.ebias;
+        one = be >= 1;
+        const double s = std::nearbyint(std::ldexp(a, one ? mb + 1 : (int)std::max<i64>(mb + be, -2)));
+        m = (u64)s;
+        e = one ? (u64)be : 0;
+        if (one) {
+            if (m >> (mb + 1)) {                         // rounded up to the next power of two
+                m >>= 1;
+                e++;
+            }
+            m &= (1ull << mb) - 1;
+        } else if (m >> mb) {                            // rounded up to the smallest normal number
+            m = 0;
+            e = 1;
+            one = true;
+        }
+        if (e >= emax) {
+            e = emax;
+            m = 0;
+        }
+    }
+    setbits(p, t.epos, t.esize, e);
+    setbits(p, t.mpos + frac - mb, mb, m);
+    if (explicit1) {
+        setbits(p, t.mpos + frac, 1, one ? 1 : 0);
+    }
+}
+
 static void bswapN(u8* p, size_t esz, size_t stride, size_t n) {
     for (size_t i = 0; i < n; i++, p += stride) {
         std::reverse(p, p + esz);
     }
 }
 
+static TypeP viaType(const Type& t) {
+    return t.cls == T_FLOAT ? mkfloat(8, HOSTBE) : mkint(8, t.cls == T_INT && t.sign, HOSTBE);
+}
+
 static void numconv(const Type& st, const u8* s, size_t ss, const Type& dt, u8* d, size_t ds, size_t n) {
+    if (custom(st) || custom(dt)) {
+        const Type& t = custom(st) ? numbase(st) : numbase(dt);
+        if (!customOk(t)) {
+            fail("unsupported number format %s", t.desc().c_str());
+        }
+        const TypeP via = viaType(t);
+        const size_t BLK = 1024;
+        std::vector<u64> tmp(std::min(n, BLK));
+        for (size_t o = 0; o < n; o += BLK) {
+            const size_t m = std::min(BLK, n - o);
+            u8 b[16];
+            if (custom(st)) {
+                for (size_t i = 0; i < m; i++) {
+                    const u8* q = s + (o + i) * ss;
+                    memcpy(b, q, t.size);
+                    if (t.be) {
+                        std::reverse(b, b + t.size);
+                    }
+                    if (t.cls == T_FLOAT) {
+                        double v = unpackFloat(t, b);
+                        memcpy(&tmp[i], &v, 8);
+                    } else {
+                        const int up = 64 - t.prec;
+                        u64 v = getbits(b, t.bitoff, t.prec);
+                        tmp[i] = t.cls == T_INT && t.sign ? (u64)((i64)(v << up) >> up) : v;
+                    }
+                }
+                numconv(*via, (const u8*)tmp.data(), 8, dt, d + o * ds, ds, m);
+            } else {
+                numconv(st, s + o * ss, ss, *via, (u8*)tmp.data(), 8, m);
+                for (size_t i = 0; i < m; i++) {
+                    memset(b, 0, sizeof(b));
+                    if (t.cls == T_FLOAT) {
+                        double v;
+                        memcpy(&v, &tmp[i], 8);
+                        packFloat(t, v, b);
+                    } else {
+                        u64 v = tmp[i];
+                        const u64 top = (t.prec == 64 ? 0 : 1ull << t.prec) - 1;
+                        if (t.cls == T_INT && t.sign) {
+                            const i64 hi = (i64)(top >> 1);
+                            v = (u64)std::max(-hi - 1, std::min(hi, (i64)v));
+                        } else if (t.cls == T_INT) {
+                            v = std::min(v, top);
+                        }
+                        setbits(b, t.bitoff, t.prec, v);
+                    }
+                    if (t.be) {
+                        std::reverse(b, b + t.size);
+                    }
+                    memcpy(d + (o + i) * ds, b, t.size);
+                }
+            }
+        }
+        return;
+    }
     int si = numidx(st), di = numidx(dt);
     if (si < 0 || di < 0) {
         fail("unsupported numeric conversion %s -> %s", st.desc().c_str(), dt.desc().c_str());
@@ -811,7 +1015,7 @@ static bool isnum(const Type& t) {
 
 bool convertible(const Type& a, const Type& b) {
     if (isnum(a) && isnum(b)) {
-        return numidx(a) >= 0 && numidx(b) >= 0;
+        return (custom(a) ? customOk(a) : numidx(a) >= 0) && (custom(b) ? customOk(b) : numidx(b) >= 0);
     }
     if (a.cls == T_STRING && b.cls == T_STRING) {
         return true;

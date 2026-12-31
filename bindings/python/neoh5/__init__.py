@@ -45,7 +45,8 @@ class TypeInfo(C.Structure):
 
 class CreateOpts(C.Structure):
     _fields_ = [("layout", C.c_int), ("chunk", U64P), ("deflate", C.c_int),
-                ("shuffle", C.c_int), ("fletcher32", C.c_int), ("fill", C.c_void_p)]
+                ("shuffle", C.c_int), ("fletcher32", C.c_int), ("fill", C.c_void_p),
+                ("lzf", C.c_int), ("nbit", C.c_int), ("scaleoffset", C.c_int), ("scale", C.c_int)]
 
 
 def _sig(name, res, *args):
@@ -454,7 +455,8 @@ class Group(_Node):
         return Group(_ck(lib.nh5_mkgroup(self.id, path.encode())), path)
 
     def create_dataset(self, path, shape=None, dtype=None, data=None, chunks=None, maxshape=None,
-                       compression=None, shuffle=False, fletcher32=False, fillvalue=None, layout=-1):
+                       compression=None, shuffle=False, fletcher32=False, fillvalue=None, layout=-1,
+                       nbit=False, scaleoffset=None):
         if data is not None:
             data = np.asarray(data)
             if data.dtype.kind == "U":
@@ -464,10 +466,13 @@ class Group(_Node):
         dt = np.dtype(dtype if dtype is not None else "f8")
         t = _type_for(dt)
         o = CreateOpts()
-        o.layout = 2 if (chunks or maxshape or compression is not None or shuffle or fletcher32) else layout
+        o.layout = 2 if (chunks or maxshape or compression is not None or shuffle or fletcher32 or nbit
+                         or scaleoffset is not None) else layout
         if chunks and chunks is not True:
             o.chunk = _u64(chunks)
-        o.deflate = -1 if compression is None else (4 if compression in ("gzip", True) else int(compression))
+        o.lzf, o.nbit = int(compression == "lzf"), int(bool(nbit))
+        o.scaleoffset, o.scale = int(scaleoffset is not None), int(scaleoffset or 0)
+        o.deflate = -1 if compression in (None, "lzf") else (4 if compression in ("gzip", True) else int(compression))
         o.shuffle, o.fletcher32 = int(bool(shuffle)), int(bool(fletcher32))
         fv = None
         if fillvalue is not None:
