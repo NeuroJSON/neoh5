@@ -272,7 +272,7 @@ std::string joinPath(const std::string& base, const std::string& rel) {
     return b + rel;
 }
 
-NodeP mkgroups(File* f, NodeP from, const std::string& path, bool parents, std::string& leaf, NodeP& parent) {
+NodeP mkgroups(File*& f, NodeP from, const std::string& path, bool parents, std::string& leaf, NodeP& parent) {
     std::vector<std::string> comp;
     size_t i = 0;
     while (i < path.size()) {
@@ -296,6 +296,7 @@ NodeP mkgroups(File* f, NodeP from, const std::string& path, bool parents, std::
         Link l;
         if (findLink(*cur, comp[k], l)) {
             cur = walk(f, cur, comp[k]);
+            f = cur->f;
             if (cur->kind() != N_GROUP) {
                 fail("'%s' is not a group", comp[k].c_str());
             }
@@ -322,12 +323,13 @@ DatasetP datasetOf(File* f, const NodeP& n) {
     if (it != f->dsets.end()) {
         return it->second;
     }
-    DatasetP d(new Dataset(n));
+    DatasetP d(new Dataset(f->node(n->addr)));     // not n, which may keep the file open
     f->dsets[n->addr] = d;
     return d;
 }
 
-nh5_t openNode(const FileP& f, const NodeP& n, const std::string& path) {
+nh5_t openNode(const FileP& from, const NodeP& n, const std::string& path) {
+    const FileP f = n->f == from.get() ? from : n->f->shared_from_this();
     Ent e;
     e.file = f;
     e.node = n;
@@ -520,6 +522,24 @@ int nh5_softlink(nh5_t loc, const char* path, const char* target) {
     NH5_CATCH("nh5_softlink", -1)
 }
 
+int nh5_extlink(nh5_t loc, const char* path, const char* file, const char* target) {
+    NH5_TRY
+    File* f;
+    NodeP n;
+    locOf(loc, f, n);
+    std::string leaf;
+    NodeP parent;
+    mkgroups(f, n, path, true, leaf, parent);
+    Link l;
+    l.name = leaf;
+    l.kind = 64;
+    l.extfile = file;
+    l.target = target;
+    addLink(*parent, l);
+    return 0;
+    NH5_CATCH("nh5_extlink", -1)
+}
+
 int nh5_hardlink(nh5_t loc, const char* path, nh5_t node) {
     NH5_TRY
     File* f;
@@ -533,6 +553,9 @@ int nh5_hardlink(nh5_t loc, const char* path, nh5_t node) {
     std::string leaf;
     NodeP parent;
     mkgroups(f, n, path, true, leaf, parent);
+    if (f != f2) {
+        fail("hard links cannot cross files");
+    }
     Link l;
     l.name = leaf;
     l.addr = t->addr;
@@ -818,7 +841,7 @@ nh5_t nh5_create(nh5_t loc, const char* path, nh5_t type, int rank, const uint64
     l.addr = dn->addr;
     addLink(*parent, l);
     Ent de;
-    de.file = e.file;
+    de.file = f->shared_from_this();
     de.node = dn;
     de.ds = d;
     de.path = joinPath(e.path, path);

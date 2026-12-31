@@ -11,6 +11,7 @@
  * SPDX-License-Identifier: BSD-3-Clause OR GPL-3.0-or-later
  */
 #include "nh5.hpp"
+#include <cstdlib>
 #include <algorithm>
 
 namespace nh5 {
@@ -971,10 +972,79 @@ bool delAttr(Node& o, const std::string& name) {
 }
 
 /* ---------------------------------------------------------------- path walk */
+static bool isAbsolute(const std::string& p) {
+    return !p.empty() && (p[0] == '/' || p[0] == '\\' || (p.size() > 1 && p[1] == ':'));
+}
+
+/* the file an external link names: in the directories of HDF5_EXT_PREFIX, then that of the file
+ * with the link, then as given; an absolute name as given, then by its last part in those places */
+static FileP openLinked(File* f, const Link& l) {
+    std::vector<std::string> dirs, tries;
+    const char* env = getenv("HDF5_EXT_PREFIX");
+#ifdef _WIN32
+    const char* const seps = "/\\", listsep = ';';
+#else
+    const char* const seps = "/";
+    const char listsep = ':';
+#endif
+    for (std::string s = env ? env : ""; !s.empty();) {
+        size_t k = s.find(listsep);
+        if (k != 0) {
+            dirs.push_back(s.substr(0, k) + "/");
+        }
+        s = k == std::string::npos ? "" : s.substr(k + 1);
+    }
+    size_t k = f->path.find_last_of(seps);
+    dirs.push_back(k == std::string::npos ? "" : f->path.substr(0, k + 1));
+    std::string name = l.extfile;
+    if (isAbsolute(name)) {
+        tries.push_back(name);
+        name = name.substr(name.find_last_of(seps) + 1);
+    }
+    for (size_t i = 0; i < dirs.size(); i++) {
+        tries.push_back(dirs[i] + name);
+    }
+    tries.push_back(name);
+    for (size_t i = 0; i < tries.size(); i++) {
+        if (!isHDF5(tries[i])) {
+            continue;
+        }
+        if (f->rw) {              // as the file with the link was opened, if the target allows it
+            try {
+                return openFile(tries[i], true);
+            } catch (Error&) {
+            }
+        }
+        return openFile(tries[i], false);
+    }
+    fail("external link '%s': cannot find the file '%s'", l.name.c_str(), l.extfile.c_str());
+}
+
+/* links followed through nested walks: more are a loop */
+struct Hops {
+    static int& depth() {
+        static thread_local int d = 0;
+        return d;
+    }
+    Hops() {
+        if (depth() >= 32) {
+            fail("too many soft or external link hops");
+        }
+        depth()++;
+    }
+    ~Hops() {
+        depth()--;
+    }
+};
+
 NodeP walk(File* f, NodeP from, const std::string& path, bool follow, Link* last) {
+    struct Hold {
+        FileP file;
+        NodeP node;
+    };
+    FileP other;              // the file that external links led to
     NodeP cur = (path.size() && path[0] == '/') ? f->node(f->root) : from;
     size_t i = 0;
-    int hops = 0;
     std::string p = path;
     while (i < p.size()) {
         while (i < p.size() && p[i] == '/') {
@@ -1006,17 +1076,27 @@ NodeP walk(File* f, NodeP from, const std::string& path, bool follow, Link* last
             if (islast && !follow) {
                 return NodeP();
             }
-            if (++hops > 32) {
-                fail("too many soft link hops");
-            }
+            Hops guard;
             NodeP base = cur;
             cur = walk(f, base, l.target, true, nullptr);
+            if (cur->f != f) {
+                f = cur->f;
+                other = f->shared_from_this();
+            }
         } else {
             if (islast && !follow) {
                 return NodeP();
             }
-            fail("external link '%s' -> %s:%s is not followed", comp.c_str(), l.extfile.c_str(), l.target.c_str());
+            Hops guard;
+            FileP t = openLinked(f, l);
+            cur = walk(t.get(), t->node(t->root), l.target, true, nullptr);
+            other = cur->f == t.get() ? t : cur->f->shared_from_this();
+            f = other.get();
         }
+    }
+    if (other) {              // the node's owner keeps its file, too
+        std::shared_ptr<Hold> h(new Hold{other, cur});
+        return NodeP(h, cur.get());
     }
     return cur;
 }

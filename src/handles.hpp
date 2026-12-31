@@ -67,10 +67,10 @@ int kindOf(nh5_t id);
 void forEachId(const std::function<void(nh5_t, Ent&)>& fn);
 
 /* shared operations */
-FileP openFile(const std::string& path, bool rw);
 FileP createFile(const std::string& path, bool excl, u64 userblock);
 Ent& locOf(nh5_t loc, File*& f, NodeP& n);  // file/group/dataset/type handle -> node
-NodeP mkgroups(File* f, NodeP from, const std::string& path, bool parents, std::string& leaf, NodeP& parent);
+/* f becomes the parent's file, another one after an external link */
+NodeP mkgroups(File*& f, NodeP from, const std::string& path, bool parents, std::string& leaf, NodeP& parent);
 nh5_t openNode(const FileP& f, const NodeP& n, const std::string& path);
 DatasetP datasetOf(File* f, const NodeP& n);
 std::string joinPath(const std::string& base, const std::string& rel);

@@ -117,6 +117,7 @@ NH5API int64_t nh5_nchildren(nh5_t group);
 NH5API int nh5_child(nh5_t group, int64_t i, char* name, size_t cap, int* kind);
 NH5API int nh5_unlink(nh5_t loc, const char* path);
 NH5API int nh5_softlink(nh5_t loc, const char* path, const char* target);
+NH5API int nh5_extlink(nh5_t loc, const char* path, const char* file, const char* target);
 NH5API int nh5_hardlink(nh5_t loc, const char* path, nh5_t node);
 
 /* ---- types */

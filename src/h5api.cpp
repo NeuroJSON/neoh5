@@ -153,7 +153,9 @@ static NodeP nodeAt(hid_t loc, const char* name, File*& f, Ent*& e) {
     if (!name || !*name || !strcmp(name, ".")) {
         return n;
     }
-    return walk(f, n, name);
+    n = walk(f, n, name);
+    f = n->f;                 // another file after an external link
+    return n;
 }
 
 static H5O_type_t otype(Node& n) {
@@ -818,7 +820,7 @@ static hid_t newDataset(hid_t loc, const char* name, hid_t tid, hid_t sid, hid_t
         addLink(*parent, l);
     }
     Ent de;
-    de.file = e->file;
+    de.file = f->shared_from_this();
     de.node = dn;
     de.ds = d;
     de.path = name ? joinPath(e->path, name) : "";
@@ -2274,7 +2276,7 @@ static herr_t commitType(hid_t loc, const char* name, hid_t tid, bool parents) {
     t->named = n->addr;
     t->nfile = f;
     t->locked = true;
-    ent(tid)->file = e->file;
+    ent(tid)->file = f->shared_from_this();
     ent(tid)->node = n;
     ent(tid)->path = name ? joinPath(e->path, name) : "";
     return 0;
@@ -2391,7 +2393,7 @@ static Attr attrOf(Ent* e) {
 }
 static hid_t newAttrId(const Ent& owner, const NodeP& n, const std::string& name) {
     Ent ae;
-    ae.file = owner.file;
+    ae.file = n->f->shared_from_this();
     ae.attr.reset(new AttrRef());
     ae.attr->node = n;
     ae.attr->name = name;
@@ -2729,13 +2731,16 @@ herr_t H5Arename(hid_t loc, const char* from, const char* to) {
 }
 
 /* ================================================================ H5L */
-static void putLink(hid_t loc, const char* name, Link l, hid_t lcpl) {
+static void putLink(hid_t loc, const char* name, Link l, hid_t lcpl, File* target = nullptr) {
     File* f;
     Ent* e;
     std::string leaf;
     NodeP parent = parentOf(loc, name, leaf, f, e, plOf(lcpl).mkparents);
     if (!f->rw) {
         fail("no write intent on file");
+    }
+    if (target && target != f) {
+        fail("hard links cannot span files");
     }
     l.name = leaf;
     l.cset = (u8)plOf(lcpl).cset;
@@ -2746,15 +2751,9 @@ herr_t H5Lcreate_hard(hid_t cloc, const char* cname, hid_t dloc, const char* dna
     File* f;
     Ent* e;
     NodeP t = nodeAt(cloc, cname, f, e);
-    File* f2;
-    NodeP dn;
-    locOf(dloc == H5L_SAME_LOC ? cloc : dloc, f2, dn);
-    if (f != f2) {
-        fail("hard links cannot span files");
-    }
     Link l;
     l.addr = t->addr;
-    putLink(dloc == H5L_SAME_LOC ? cloc : dloc, dname, l, lcpl);
+    putLink(dloc == H5L_SAME_LOC ? cloc : dloc, dname, l, lcpl, f);
     return 0;
     H5_END(-1)
 }
@@ -2840,7 +2839,7 @@ htri_t H5Lexists(hid_t loc, const char* name, hid_t) {
             return 1;
         }
         try {
-            cur = walk(f, cur, c);
+            cur = walk(cur->f, cur, c);
         } catch (Error&) {
             return 0;
         }
@@ -3229,7 +3228,11 @@ static NodeP copyNode(File* sf, NodeP src, File* df, unsigned flags, std::map<u6
                     } else if (l.kind == 1 && (flags & H5O_COPY_EXPAND_SOFT_LINK_FLAG)) {
                         try {
                             l.kind = 0;
-                            l.addr = copyNode(sf, walk(sf, src, v[i].target), df, flags, done)->addr;
+                            NodeP t = walk(sf, src, v[i].target);
+                            if (t->f != sf) {
+                                fail("leads to another file");
+                            }
+                            l.addr = copyNode(sf, t, df, flags, done)->addr;
                         } catch (Error&) {
                             l = v[i];
                         }

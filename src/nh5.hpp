@@ -492,7 +492,7 @@ void applyFilters(const std::vector<Filter>& fl, Bytes& buf, u32& mask, size_t e
 extern int g_nthreads;          // worker threads for chunk I/O (0 = auto)
 
 /* ---------------------------------------------------------------- file */
-struct File {
+struct File : std::enable_shared_from_this<File> {
     int fd = -1;
     bool rw = false;
     std::string path;
@@ -551,8 +551,10 @@ struct File {
 typedef std::shared_ptr<File> FileP;
 
 bool isHDF5(const std::string& p);
+FileP openFile(const std::string& path, bool rw);         // or the one already open
 
-/* path walk: resolve a '/'-separated path from a node */
+/* path walk: resolve a '/'-separated path from a node. An external link leads into another file:
+ * the result's f says which, and the result keeps that file open */
 NodeP walk(File* f, NodeP from, const std::string& path, bool follow = true, Link* last = nullptr);
 
 } // namespace nh5

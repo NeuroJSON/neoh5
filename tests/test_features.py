@@ -299,7 +299,70 @@ def filters():
     ok(done == 120, "damaged files are survived")
 
 
+def links():
+    print("== external links")
+    os.makedirs(path("sub"), exist_ok=True)
+    main, one, two = path("link_main.h5"), path("sub/link_one.h5"), path("sub/link_two.h5")
+    with h5py.File(two, "w") as h:
+        h["deep"] = np.arange(4)
+        h["back"] = h5py.ExternalLink("link_one.h5", "/loop")
+    with h5py.File(one, "w") as h:
+        h["g/d"] = np.arange(12).reshape(3, 4)
+        h["g/d"].attrs["unit"] = 7
+        h["g/here"] = h5py.SoftLink("d")
+        h["t"] = np.dtype([("a", "i4"), ("b", "f4")])
+        h["next"] = h5py.ExternalLink("link_two.h5", "deep")
+        h["loop"] = h5py.ExternalLink("link_two.h5", "back")
+    with neoh5.File(main, "w") as f:
+        f["local"] = np.arange(3)
+        for k, (file, obj) in dict(d=("sub/link_one.h5", "/g/d"), g=("sub/link_one.h5", "g"), root=("sub/link_one.h5", "/"),
+                                   two=("sub/link_one.h5", "next"), loop=("sub/link_one.h5", "loop"), nofile=("nothere.h5", "/x"),
+                                   noobj=("sub/link_one.h5", "/nope"), t=("sub/link_one.h5", "t"),
+                                   self=("link_main.h5", "/local"), moved=("/not/there/link_moved.h5", "/m")).items():
+            neoh5._ck(neoh5.lib.nh5_extlink(f.id, k.encode(), file.encode(), obj.encode()))
+        neoh5._ck(neoh5.lib.nh5_softlink(f.id, b"a", b"b"))
+        neoh5._ck(neoh5.lib.nh5_softlink(f.id, b"b", b"a"))
+        neoh5._ck(neoh5.lib.nh5_softlink(f.id, b"via", b"/g/here"))
+    with h5py.File(path("link_moved.h5"), "w") as h:
+        h["m"] = 5
+    with h5py.File(main, "r") as h:
+        ok(all(np.array_equal(h[k][()], np.arange(12).reshape(3, 4)) for k in ("d", "g/d", "root/g/here", "via"))
+           and list(h["two"][()]) == [0, 1, 2, 3], "libhdf5 follows the links NeoH5 writes")
+    with neoh5.File(main) as f:
+        for k in ("d", "g/d", "g/here", "root/g/d", "via"):
+            attempt("follow " + k, lambda: np.array_equal(f[k][()], np.arange(12).reshape(3, 4)) and f[k].attrs["unit"] == 7)
+        attempt("a link to a link", lambda: list(f["two"][()]) == [0, 1, 2, 3])
+        attempt("a link into the same file", lambda: list(f["self"][()]) == [0, 1, 2])
+        attempt("a file that moved next to this one", lambda: f["moved"][()] == 5)
+        attempt("groups and types", lambda: sorted(f["g"].keys()) == ["d", "here"] and f["t"].dtype.names == ("a", "b"))
+        refused("a missing file", lambda: f["nofile"], "cannot find the file 'nothere.h5'")
+        refused("a missing object", lambda: f["noobj"], "doesn't exist")
+        refused("a loop through two files", lambda: f["loop"], "too many")
+        refused("a loop of soft links", lambda: f["a"], "too many")
+        ok("d" in f and "nofile" not in f, "existence tests")
+        d = f["d"]
+    ok(d[1, 1] == 5, "an object stays readable after the file with the link is closed")
+    d.close()
+    with neoh5.File(main, "r+") as f:
+        f["d"][0, 0] = 99
+        f["d"].attrs["unit"] = 8
+        f.create_dataset("g/new", data=np.arange(2))
+        f["root"].create_group("made")
+    with h5py.File(one, "r") as h:
+        ok(h["g/d"][0, 0] == 99 and h["g/d"].attrs["unit"] == 8 and list(h["g/new"][()]) == [0, 1] and "made" in h,
+           "changes through a link reach the other file")
+    with h5py.File(main, "r") as h:
+        ok(sorted(h.keys()) == sorted(["local", "d", "g", "root", "two", "loop", "nofile", "noobj", "t", "self", "moved", "a", "b", "via"]),
+           "and leave this one as it was")
+    os.rename(two, path("link_two.h5"))
+    os.environ["HDF5_EXT_PREFIX"] = "/nowhere:" + os.path.abspath(work)
+    with neoh5.File(main) as f:
+        attempt("HDF5_EXT_PREFIX", lambda: list(f["two"][()]) == [0, 1, 2, 3])
+    del os.environ["HDF5_EXT_PREFIX"]
+
+
 attributes()
 filters()
+links()
 print("\n%d failure(s)" % len(fails))
 sys.exit(1 if fails else 0)
