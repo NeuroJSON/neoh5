@@ -59,17 +59,7 @@ jobs:
       - name: Build
         run: make -j4 CXX="g++ -fsanitize=address,undefined" CC="gcc -fsanitize=address,undefined" OPT="-O1 -g"
       - name: Test
-        env:
-          ASAN_OPTIONS: detect_leaks=0:allocator_may_return_null=1
-          UBSAN_OPTIONS: halt_on_error=1
-        run: |
-          rt="$(g++ -print-file-name=libasan.so):$(g++ -print-file-name=libubsan.so)"
-          w="$RUNNER_TEMP/w"
-          run() { LD_PRELOAD="$rt" python3 "$@"; }
-          run tests/gen_corpus.py "$w/c"
-          run tests/compare_read.py "$w"/c/earliest.h5 "$w"/c/latest.h5 "$w"/c/v18.h5 "$w"/c/userblock.h5
-          run tests/test_write.py "$w/w"
-          run tests/test_features.py "$w/f"
+        run: make test CXX="g++ -fsanitize=address,undefined" CC="gcc -fsanitize=address,undefined" OPT="-O1 -g"
 
   macos:
     name: macOS
