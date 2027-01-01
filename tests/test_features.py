@@ -357,7 +357,7 @@ def links():
         ok(sorted(h.keys()) == sorted(["local", "d", "g", "root", "two", "loop", "nofile", "noobj", "t", "self", "moved", "a", "b", "via"]),
            "and leave this one as it was")
     os.rename(two, path("link_two.h5"))
-    os.environ["HDF5_EXT_PREFIX"] = "/nowhere:" + os.path.abspath(work)
+    os.environ["HDF5_EXT_PREFIX"] = "/nowhere" + os.pathsep + os.path.abspath(work)
     with neoh5.File(main) as f:
         attempt("HDF5_EXT_PREFIX", lambda: list(f["two"][()]) == [0, 1, 2, 3])
     del os.environ["HDF5_EXT_PREFIX"]

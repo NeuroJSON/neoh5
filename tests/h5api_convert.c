@@ -133,7 +133,7 @@ static void numbers(void) {
             memcpy(back, b, sizeof(b));
             OK(H5Tconvert(nums[i].t, H5T_NATIVE_DOUBLE, 5, back, NULL, D));
             printf("%s: %d %d %d %d %d\n", nums[i].name, isinf(back[0]) && back[0] > 0, isinf(back[1]) && back[1] < 0,
-                   isnan(back[2]), isinf(back[3]) || back[3] > 1e299, back[4] == 0 || back[4] > -1e-299);
+                   isnan(back[2]) != 0, isinf(back[3]) || back[3] > 1e299, back[4] == 0 || back[4] > -1e-299);
         }
     }
 }
