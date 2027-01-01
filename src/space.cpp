@@ -119,6 +119,9 @@ static inline bool inSlab(const Slab& s, int d, u64 x) {
         return false;
     }
     u64 o = x - s.start[d];
+    if (s.count[d] == 1) {              // one block, whatever its stride says
+        return o < s.block[d];
+    }
     return (o / s.stride[d]) < s.count[d] && (o % s.stride[d]) < s.block[d];
 }
 
@@ -369,6 +372,49 @@ Bytes encodeShape(const Shape& s, int sl) {
 /* ---------------------------------------------------------------- stored selections */
 enum { SELW_NONE = 0, SELW_POINTS = 1, SELW_HYPER = 2, SELW_ALL = 3 };
 
+/* The blocks that a list of rows makes up along dimension d and later ones, each as its first and
+ * last position in those dimensions. Equal neighbors are one block. rows: (coordinates, length),
+ * in order; those in [lo, hi) agree in the earlier dimensions. */
+typedef std::pair<std::vector<u64>, u64> Row;
+static std::vector<std::vector<u64> > rowBlocks(const std::vector<Row>& rows, size_t lo, size_t hi, int d) {
+    std::vector<std::vector<u64> > out, last;
+    const int r = (int)rows[lo].first.size(), w = r - d;
+    u64 from = 0, to = 0;
+    auto emit = [&]() {
+        for (const std::vector<u64>& b : last) {
+            std::vector<u64> e(1, from);
+            e.insert(e.end(), b.begin(), b.begin() + (w - 1));
+            e.push_back(to);
+            e.insert(e.end(), b.begin() + (w - 1), b.end());
+            out.push_back(e);
+        }
+    };
+    if (d == r - 1) {
+        for (size_t i = lo; i < hi; i++) {
+            const u64 a = rows[i].first[d];
+            out.push_back({a, a + rows[i].second - 1});
+        }
+        return out;
+    }
+    for (size_t i = lo; i < hi;) {
+        const u64 x = rows[i].first[d];
+        size_t j = i;
+        while (j < hi && rows[j].first[d] == x) {
+            j++;
+        }
+        std::vector<std::vector<u64> > part = rowBlocks(rows, i, j, d + 1);
+        if (i == lo || x != to + 1 || part != last) {
+            emit();
+            last.swap(part);
+            from = x;
+        }
+        to = x;
+        i = j;
+    }
+    emit();
+    return out;
+}
+
 /* the corners (first, last) of a hyperslab's blocks */
 std::vector<u64> hyperBlocks(const Shape& s) {
     std::vector<u64> out;
@@ -409,14 +455,16 @@ std::vector<u64> hyperBlocks(const Shape& s) {
         }
         return out;
     }
-    s.rows([&](const u64 * c, u64 l) {
-        for (int i = 0; i < r; i++) {
-            out.push_back(c[i]);
-        }
-        for (int i = 0; i < r; i++) {
-            out.push_back(c[i] + (i == r - 1 ? l - 1 : 0));
-        }
+    Shape here = s;                      // the offset moves the selection, not its description
+    here.offset.clear();
+    std::vector<Row> rows;
+    here.rows([&](const u64 * c, u64 l) {
+        rows.push_back(Row(std::vector<u64>(c, c + r), l));
     });
+    if (!rows.empty())
+        for (const std::vector<u64>& b : rowBlocks(rows, 0, rows.size(), 0)) {
+            out.insert(out.end(), b.begin(), b.end());
+        }
     return out;
 }
 
@@ -430,7 +478,14 @@ Bytes encodeSel(const Shape& s, bool regular) {
         return w.b;
     }
     int r = s.rank();
+    auto check = [](const std::vector<u64>& v) {
+        for (u64 x : v)
+            if (x >> 32) {
+                fail("this selection has coordinates that do not fit its stored form");
+            }
+    };
     if (s.sel == SEL_POINTS) {
+        check(s.pts);
         size_t np = s.pts.size() / r;
         w.u4(SELW_POINTS);
         w.u4(1);
@@ -459,10 +514,7 @@ Bytes encodeSel(const Shape& s, bool regular) {
         return w.b;
     }
     std::vector<u64> b = hyperBlocks(s);
-    for (size_t i = 0; i < b.size(); i++)
-        if (b[i] >> 32) {
-            fail("this selection has coordinates that do not fit its stored form");
-        }
+    check(b);
     size_t nb = b.size() / (2 * r);
     w.u4(SELW_HYPER);
     w.u4(1);
@@ -518,6 +570,76 @@ static void regularize(Shape& s) {
         return;
     }
     s.slabs.assign(1, p);
+}
+
+/* a hyperslab selection combined from several as its separate blocks, or as one regular pattern */
+Shape simplified(const Shape& s) {
+    Shape o = s;
+    if (s.sel != SEL_HYPER || s.slabs.size() < 2) {
+        return o;
+    }
+    const std::vector<u64> b = hyperBlocks(s);
+    const size_t r = s.rank();
+    o.slabs.clear();
+    for (size_t i = 0; i < b.size(); i += 2 * r) {
+        Slab a;
+        a.op = i ? OP_OR : OP_SET;
+        a.start.assign(&b[i], &b[i] + r);
+        a.stride.assign(r, 1);
+        a.count.assign(r, 1);
+        for (size_t d = 0; d < r; d++) {
+            a.block.push_back(b[i + r + d] - b[i + d] + 1);
+        }
+        o.slabs.push_back(a);
+    }
+    regularize(o);
+    return o;
+}
+
+/* whether two selections have the same shape: the same elements relative to their first one, in
+ * the same order. The selection with more dimensions must be one element thick in the extra ones. */
+bool sameShape(const Shape& a, const Shape& b) {
+    if (a.nselected() != b.nselected()) {
+        return false;
+    }
+    if (a.rank() < b.rank()) {
+        return sameShape(b, a);
+    }
+    const int ra = a.rank(), rb = b.rank(), extra = ra - rb;
+    auto list = [](const Shape & s) {
+        std::vector<Row> v;
+        const int r = s.rank();
+        s.rows([&](const u64 * c, u64 n) {
+            if (!v.empty() && std::equal(c, c + r - 1, v.back().first.begin()) && v.back().first[r - 1] + v.back().second == c[r - 1]) {
+                v.back().second += n;
+            } else {
+                v.push_back(Row(std::vector<u64>(c, c + r), n));
+            }
+        });
+        return v;
+    };
+    std::vector<u64> alo, ahi, blo, bhi;
+    if (!a.bounds(alo, ahi) || !b.bounds(blo, bhi) || !rb) {
+        return true;                     // both empty, or both a single element
+    }
+    for (int d = 0; d < extra; d++)
+        if (alo[d] != ahi[d]) {
+            return false;
+        }
+    const std::vector<Row> x = list(a), y = list(b);
+    if (x.size() != y.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < x.size(); i++) {
+        if (x[i].second != y[i].second) {
+            return false;
+        }
+        for (int d = 0; d < rb; d++)
+            if (x[i].first[extra + d] - alo[extra + d] != y[i].first[d] - blo[d]) {
+                return false;
+            }
+    }
+    return true;
 }
 
 void decodeSel(Rd& r, Shape& s, bool anyrank) {

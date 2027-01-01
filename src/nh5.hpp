@@ -243,7 +243,7 @@ struct Field {
 
 /* One element type. Sizes are always the in-memory sizes; vlen elements are
  * pointers in memory (char* for strings, {size_t,void*} for sequences) and
- * 16-byte heap ids in the file - see fileSize()/fileLayout(). */
+ * 16-byte heap ids in the file - see fileLayout(). */
 struct Type {
     TClass cls = T_INT;
     size_t size = 1;
@@ -269,7 +269,6 @@ struct Type {
         return cls == T_VLEN || (cls == T_STRING && vstr);
     }
     bool hasvlen() const;       // contains vlen anywhere
-    size_t fileSize() const;    // element size in the file encoding
     std::string desc() const;   // debug description
 };
 
@@ -343,6 +342,8 @@ struct Shape {
 Bytes encodeShape(const Shape& s, int sl = 8);
 Shape decodeShape(const Bytes& raw, int sl = 8);
 std::vector<u64> hyperBlocks(const Shape& s);             // first and last corner of each block
+Shape simplified(const Shape& s);                         // a combined hyperslab selection in its plainest form
+bool sameShape(const Shape& a, const Shape& b);
 Bytes encodeSel(const Shape& s, bool regular = false);    // regular: a hyperslab as start, stride, count, block
 void decodeSel(Rd& r, Shape& s, bool anyrank = false);    // anyrank: the rank comes from the selection
 
@@ -412,7 +413,6 @@ void bt2Iterate(File* f, u64 hdr, const std::function<void(const u8*, size_t)>& 
 Bytes sharedMsg(File* f, u16 type, const Bytes& raw);
 Bytes sharedGet(File* f, u16 type, const u8* id, size_t idlen);
 Bytes fheapGet(File* f, u64 hdr, const u8* id, size_t idlen);
-size_t fheapIdLen(File* f, u64 hdr);
 Bytes encodeLink(const Link& l);
 Link decodeLink(const Bytes& raw, File* f);
 
@@ -421,12 +421,15 @@ std::vector<Link> listLinks(Node& g);                     // name order
 bool findLink(Node& g, const std::string& name, Link& out);
 void addLink(Node& g, const Link& l);
 bool delLink(Node& g, const std::string& name);
-void makeGroup(Node& n);                                  // init a new-style group
+void makeGroup(Node& n, int order = 0);                   // init a new-style group; order: of links, 1 tracked, 2 indexed
 
 /* attributes */
+Bytes encodeAinfo(int order = 0, u64 next = 0);           // the message that describes an object's attributes
+void orderAttrs(Node& o, int order);                      // set how a new object tracks their creation order
 std::vector<Attr> listAttrs(Node& o);
 bool findAttr(Node& o, const std::string& name, Attr& out);
 void putAttr(Node& o, const Attr& a);                     // add or replace
+void countType(File* f, const TypeP& t, int change);     // a use of a named type, or one less
 bool delAttr(Node& o, const std::string& name);
 bool attrsTooLarge(const Node& o);                        // an attribute does not fit a header message
 std::vector<Msg> denseAttrMsgs(Node& o);                  // write dense storage, return the header's messages
@@ -480,7 +483,7 @@ struct Dataset {
     std::vector<Filter> filters;
     Bytes fill;                 // file encoding, empty = zeros
     int alloct = 2, fillt = 2;  // allocation / fill write time
-    bool fillset = false;
+    bool fillset = false, fillundef = false;
     std::string extfile;        // unsupported marker
     /* chunk table keyed by scaled coords */
     bool loaded = false, idirty = false;
@@ -516,9 +519,11 @@ struct DCreate {               // dataset creation options
     std::vector<u64> chunk;
     std::vector<Filter> filters;
     Bytes fill;                 // memory-type fill (converted on create)
+    bool nofill = false;        // the value of elements never written is undefined
     TypeP filltype;
     int alloct = 0, fillt = 2;
     bool track_times = false;
+    int attrorder = 0;          // attributes' creation order: 1 tracked, 2 indexed
     std::vector<VMap> vmaps;    // the mappings of a virtual dataset (layout 3)
     bool rawfilters = false;    // the filters' parameters are complete (a copy of a dataset)
 };

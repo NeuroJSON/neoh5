@@ -512,10 +512,10 @@ static Bytes encodeLayout(const Store& s) {
     return w.b;
 }
 
-static Bytes encodeFill(int alloct, int fillt, bool defined, const Bytes& v) {
+static Bytes encodeFill(int alloct, int fillt, bool defined, const Bytes& v, bool undefined) {
     Wr w;
     w.u1(3);
-    w.u1((alloct & 3) | ((fillt & 3) << 2) | (defined ? 0x20 : 0));
+    w.u1((alloct & 3) | ((fillt & 3) << 2) | (defined ? 0x20 : 0) | (undefined ? 0x10 : 0));
     if (defined) {
         w.u4(v.size());
         w.raw(v.data(), v.size());
@@ -553,7 +553,8 @@ void Dataset::load() {
                     fill.assign(r.p, r.p + n);
                 }
             }
-            fillset = def != 0;
+            fillset = def != 0 && !fill.empty();
+            fillundef = def == 0;
         } else {
             u8 fl = r.u1();
             alloct = fl & 3;
@@ -564,6 +565,7 @@ void Dataset::load() {
                 fill.assign(r.p, r.p + n);
                 fillset = true;
             }
+            fillundef = (fl & 0x10) != 0;
         }
     } else if ((m = node->find(M_FILLOLD))) {
         Rd r = f->rd(m->data.data(), m->data.size());
@@ -590,7 +592,7 @@ void Dataset::load() {
     if (st.cls == 2 && std::count(st.cdims.begin(), st.cdims.end(), 0)) {
         fail("a chunk has a size of zero");
     }
-    if (st.cls == 2 && st.cdims.size() != space.dims.size()) {
+    if (st.cls == 2 && (st.cdims.size() != space.dims.size() || st.cdims.empty())) {
         fail("chunk rank mismatch");
     }
     if ((m = node->find(M_FILTER))) {
@@ -1800,7 +1802,14 @@ DatasetP createDataset(File* f, const TypeP& mtype, const Shape& sp, const DCrea
     st.cls = layout;
     st.ver = 3;
     st.esize = (u32)ft->size;
-    u64 total = sp.npoints() * ft->size;
+    u64 total = ft->size;
+    for (size_t d = 0; d < sp.dims.size(); d++) {
+        if (sp.dims[d] && total > (UNDEF >> 1) / sp.dims[d] && sp.npoints()) {
+            fail("the dataset is too large");
+        }
+        total *= sp.dims[d];
+    }
+    total = sp.npoints() ? total : 0;
     if (layout == 2) {
         st.cdims = opt.chunk;
         if (st.cdims.empty()) {     // pick ~1 MiB chunks
@@ -1825,6 +1834,9 @@ DatasetP createDataset(File* f, const TypeP& mtype, const Shape& sp, const DCrea
                     if (st.cdims[d] > st.cdims[big]) {
                         big = d;
                     }
+                if (st.cdims[big] == 1) {
+                    break;          // the elements are larger than that
+                }
                 st.cdims[big] = (st.cdims[big] + 1) / 2;
             }
         }
@@ -1902,6 +1914,7 @@ DatasetP createDataset(File* f, const TypeP& mtype, const Shape& sp, const DCrea
         w.addr(mtype->named);
         tb = w.b;
         tfl = 2 | 1;
+        countType(f, mtype, 1);
     } else {
         encodeType(tw, *ft);
         tb = tw.b;
@@ -1916,7 +1929,7 @@ DatasetP createDataset(File* f, const TypeP& mtype, const Shape& sp, const DCrea
         const Bytes v = encodeVirtual(f, opt.vmaps, s);
         f->gput(v.data(), v.size(), st.addr, st.vidx);
     }
-    Bytes fb = encodeFill(layout >= 2 ? 3 : 1, opt.fillt, !fill.empty(), fill);
+    Bytes fb = encodeFill(opt.alloct ? opt.alloct : (layout >= 2 ? 3 : 1), opt.fillt, !fill.empty(), fill, opt.nofill);
     Bytes lb = encodeLayout(st);
     Bytes pb = filters.empty() ? Bytes() : encodeFilters(filters);
     size_t need = sb.size() + tb.size() + fb.size() + lb.size() + pb.size() + 5 * 6 + 96;
@@ -1928,12 +1941,8 @@ DatasetP createDataset(File* f, const TypeP& mtype, const Shape& sp, const DCrea
     if (!pb.empty()) {
         out->add(M_FILTER, pb, 0);
     }
-    Wr ai;
-    ai.u1(0);
-    ai.u1(0);
-    ai.addr(UNDEF);
-    ai.addr(UNDEF);
-    out->add(M_AINFO, ai.b, 0);
+    out->add(M_AINFO, encodeAinfo(), 0);
+    orderAttrs(*out, opt.attrorder);
     DatasetP d(new Dataset(out));
     d->loaded = true;
     f->dsets[out->addr] = d;

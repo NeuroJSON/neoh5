@@ -277,11 +277,6 @@ Bytes sharedMsg(File* f, u16 type, const Bytes& raw) {
     }
     return m->data;
 }
-size_t fheapIdLen(File* f, u64 hdr) {
-    FHeap h(f, hdr);
-    return h.idlen;
-}
-
 /* ---------------------------------------------------------------- links */
 Link decodeLink(const Bytes& raw, File* f) {
     Rd r = f->rd(raw.data(), raw.size());
@@ -485,29 +480,46 @@ bool findLink(Node& g, const std::string& name, Link& out) {
     return false;
 }
 
-static Bytes encodeLinfo(bool track, i64 maxco) {
+/* order: bit 0 creation order tracked, bit 1 indexed; next: the number of the next link */
+static Bytes encodeLinfo(int order, i64 next) {
     Wr w;
     w.u1(0);
-    w.u1(track ? 1 : 0);
-    if (track) {
-        w.u8_((u64)maxco);
+    w.u1(order & 3);
+    if (order & 1) {
+        w.u8_((u64)next);
     }
     w.addr(UNDEF);
     w.addr(UNDEF);
+    if (order & 2) {
+        w.addr(UNDEF);
+    }
     return w.b;
 }
 
-static Bytes encodeAinfo() {
+Bytes encodeAinfo(int order, u64 next) {
     Wr w;
     w.u1(0);
-    w.u1(0);
+    w.u1(order & 3);
+    if (order & 1) {
+        w.u2(next);
+    }
     w.addr(UNDEF);
     w.addr(UNDEF);
+    if (order & 2) {
+        w.addr(UNDEF);
+    }
     return w.b;
 }
 
-void makeGroup(Node& n) {
-    n.add(M_LINFO, encodeLinfo(false, 0));
+void orderAttrs(Node& o, int order) {
+    if (order & 1) {
+        o.oflags |= (order & 3) << 2;
+        o.find(M_AINFO)->data = encodeAinfo(order);
+    }
+}
+
+void makeGroup(Node& n, int order) {
+    n.add(M_LINFO, encodeLinfo(order, 0));
     Bytes gi(2, 0);
     n.add(M_GINFO, gi);
     if (n.ver > 1) {
@@ -517,21 +529,21 @@ void makeGroup(Node& n) {
 }
 
 /* convert any group to compact new-style storage */
-static void compactGroup(Node& g, bool& track, i64& maxco) {
-    track = false;
-    maxco = -1;
+static void compactGroup(Node& g, int& order, i64& next) {
+    order = 0;
+    next = 0;
     File* f = g.f;
     Msg* li = g.find(M_LINFO);
     if (li) {
         Rd r = f->rd(li->data.data(), li->data.size());
         r.u1();
         u8 fl = r.u1();
-        track = fl & 1;
-        if (track) {
-            maxco = (i64)r.u8_();
+        order = fl & 3;
+        if (order & 1) {
+            next = (i64)r.u8_();
         }
         u64 fh = r.addr();
-        if (fh == UNDEF && !(fl & 2)) {
+        if (fh == UNDEF) {
             return;    // already compact
         }
     }
@@ -545,11 +557,11 @@ static void compactGroup(Node& g, bool& track, i64& maxco) {
     g.drop(M_LINFO);
     g.drop(M_LINK);
     for (size_t i = 0; i < v.size(); i++) {
-        maxco = std::max(maxco, v[i].corder);
+        next = std::max(next, v[i].corder + 1);
     }
     std::vector<Msg> keep = g.msgs;
     g.msgs.clear();
-    g.add(M_LINFO, encodeLinfo(track, maxco < 0 ? 0 : maxco + (track ? 0 : 0)));
+    g.add(M_LINFO, encodeLinfo(order, next));
     if (!g.find(M_GINFO)) {
         bool has = false;
         for (size_t i = 0; i < keep.size(); i++) {
@@ -568,7 +580,14 @@ static void compactGroup(Node& g, bool& track, i64& maxco) {
     g.dirty = true;
 }
 
+/* a file opened read-only refuses a change at once, not only when it is written */
+static void writable(const Node& n) {
+    if (!n.f->rw) {
+        fail("file is read-only");
+    }
+}
 void addLink(Node& g, const Link& l0) {
+    writable(g);
     Link dummy;
     if (findLink(g, l0.name, dummy)) {
         fail("link '%s' already exists", l0.name.c_str());
@@ -576,14 +595,14 @@ void addLink(Node& g, const Link& l0) {
     if (l0.name.empty() || l0.name.find('/') != std::string::npos) {
         fail("invalid link name '%s'", l0.name.c_str());
     }
-    bool track;
-    i64 maxco;
-    compactGroup(g, track, maxco);
+    int order;
+    i64 next;
+    compactGroup(g, order, next);
     Link l = l0;
-    if (track) {
-        l.corder = maxco + 1;
+    if (order & 1) {
+        l.corder = next;
         Msg* li = g.find(M_LINFO);
-        li->data = encodeLinfo(true, l.corder);
+        li->data = encodeLinfo(order, next + 1);
     } else {
         l.corder = -1;
     }
@@ -613,6 +632,7 @@ void addLink(Node& g, const Link& l0) {
 }
 
 bool delLink(Node& g, const std::string& name) {
+    writable(g);
     Link dummy;
     if (!findLink(g, name, dummy)) {
         return false;
@@ -624,9 +644,9 @@ bool delLink(Node& g, const std::string& name) {
             t->setRefs(r - 1);
         }
     }
-    bool track;
-    i64 maxco;
-    compactGroup(g, track, maxco);
+    int order;
+    i64 next;
+    compactGroup(g, order, next);
     for (size_t i = 0; i < g.msgs.size(); i++)
         if (g.msgs[i].type == M_LINK && decodeLink(g.msgs[i].data, g.f).name == name) {
             g.msgs.erase(g.msgs.begin() + i);
@@ -701,6 +721,12 @@ Bytes encodeAttr(const Attr& a) {
     w.raw(sb.data(), sb.size());
     w.raw(a.data.data(), a.data.size());
     return w.b;
+}
+
+/* whether an object keeps the order in which its attributes were created */
+static bool attrOrder(Node& o) {
+    const Msg* m = o.find(M_AINFO);
+    return m && m->data.size() > 1 && (m->data[1] & 1);
 }
 
 static std::vector<Attr> rawAttrs(Node& o, bool& dense) {
@@ -973,7 +999,21 @@ static void compactAttrs(Node& o) {
     o.dirty = true;
 }
 
+/* A named type counts the datasets and attributes that use it beside its links: without that,
+ * deleting one of them elsewhere would also delete the type. */
+void countType(File* f, const TypeP& t, int change) {
+    if (t->named == UNDEF || t->nfile != f) {
+        return;
+    }
+    NodeP n = f->node(t->named);
+    const u32 refs = n->refs();
+    if (change > 0 || refs > 1) {
+        n->setRefs(refs + change);
+    }
+}
+
 void putAttr(Node& o, const Attr& a) {
+    writable(o);
     Bytes enc = encodeAttr(a);
     if (enc.size() > kMaxAttrMsg && o.ver == 1) {
         fail("attribute '%s' (%zu bytes) is too large for an object in the format before HDF5 1.8", a.name.c_str(), enc.size());
@@ -982,28 +1022,31 @@ void putAttr(Node& o, const Attr& a) {
     if (o.ver > 1 && !o.find(M_AINFO)) {    // libhdf5 counts v2-header attributes via this message
         o.add(M_AINFO, encodeAinfo());
     }
-    i64 co = -1;
+    i64 next = attrOrder(o) ? (i64)getle(&o.find(M_AINFO)->data[2], 2) : 0;
     for (size_t i = 0; i < o.msgs.size(); i++)
         if (o.msgs[i].type == M_ATTR && attrNamed(o.msgs[i].data, a.name)) {
+            countType(o.f, a.type, 1);
+            countType(o.f, decodeAttr(o.msgs[i].data, o.f).type, -1);
             o.msgs[i].data = enc;
             o.dirty = true;
             return;
         } else if (o.msgs[i].type == M_ATTR) {
-            co = std::max<i64>(co, o.msgs[i].corder);
+            next = std::max<i64>(next, o.msgs[i].corder + 1);
         }
     o.add(M_ATTR, enc);
-    o.msgs.back().corder = (u16)(co + 1);
-    if (Msg* m = o.find(M_AINFO)) {    // bump max creation index if tracked
-        if (m->data.size() > 1 && (m->data[1] & 1)) {
-            putle(&m->data[2], (u64)(co + 1), 2);
-        }
+    countType(o.f, a.type, 1);
+    o.msgs.back().corder = (u16)next;
+    if (attrOrder(o)) {                 // the number of the next one
+        putle(&o.find(M_AINFO)->data[2], (u64)(next + 1), 2);
     }
 }
 
 bool delAttr(Node& o, const std::string& name) {
+    writable(o);
     compactAttrs(o);
     for (size_t i = 0; i < o.msgs.size(); i++)
         if (o.msgs[i].type == M_ATTR && attrNamed(o.msgs[i].data, name)) {
+            countType(o.f, decodeAttr(o.msgs[i].data, o.f).type, -1);
             o.msgs.erase(o.msgs.begin() + i);
             o.dirty = true;
             return true;

@@ -332,9 +332,10 @@ std::shared_ptr<VSource> Dataset::source(const VMap& m) {
             const char* env = getenv("HDF5_VDS_PREFIX");
             std::string pre = env && *env ? env : vprefix;
             const std::string origin = "${ORIGIN}";
-            for (size_t k; (k = pre.find(origin)) != std::string::npos;) {
-                const size_t e = f->path.find_last_of("/\\");
-                pre.replace(k, origin.size(), e == std::string::npos ? "." : f->path.substr(0, e));
+            const size_t e = f->path.find_last_of("/\\");
+            const std::string here = e == std::string::npos ? "." : f->path.substr(0, e);
+            for (size_t k = 0; (k = pre.find(origin, k)) != std::string::npos; k += here.size()) {
+                pre.replace(k, origin.size(), here);
             }
             t = findLinked(f, m.file, pre);
             if (!t) {
@@ -449,13 +450,10 @@ void Dataset::refreshVirtual() {
             }
             n = have * ds.block[d];
         }
-        u64 end = 0;
-        if (n) {
-            const Axis a = axisOf(ds, d, n);
-            end = a.pos(n - 1) + 1;
-        }
-        full[d] = std::max(full[d], end);
-        first[d] = std::min(first[d], end);
+        const Axis a = axisOf(ds, d, n);
+        full[d] = std::max(full[d], n ? a.pos(n - 1) + 1 : 0);
+        /* where the first one without a source would be; without any numbered source, nowhere */
+        first[d] = std::min(first[d], n || m.sdim >= 0 ? a.pos(n) : 0);
     }
     for (int d = 0; d < r; d++)
         if (grows[d]) {

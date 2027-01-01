@@ -167,14 +167,6 @@ TypeP memLayout(const TypeP& t) {
     relayout(*c, false, 8);
     return c;
 }
-size_t Type::fileSize() const {
-    if (!hasvlen()) {
-        return size;
-    }
-    TypeP c(new Type(*this));
-    relayout(*c, true, 8);
-    return c->size;
-}
 
 static bool custom(const Type& t);
 
@@ -254,9 +246,9 @@ bool same(const Type& a, const Type& b) {
     switch (a.cls) {
         case T_INT:
         case T_BITS:
-            return a.be == b.be && (a.cls == T_BITS || a.sign == b.sign) && a.prec == b.prec && a.bitoff == b.bitoff;
+            return a.be == b.be && (a.cls == T_BITS || a.sign == b.sign) && a.prec == b.prec && a.bitoff == b.bitoff && a.pad == b.pad;
         case T_FLOAT:
-            return a.be == b.be && a.epos == b.epos && a.esize == b.esize && a.mpos == b.mpos && a.msize == b.msize
+            return a.be == b.be && a.prec == b.prec && a.bitoff == b.bitoff && a.pad == b.pad && a.epos == b.epos && a.esize == b.esize && a.mpos == b.mpos && a.msize == b.msize
                    && a.ebias == b.ebias && a.norm == b.norm && a.signpos == b.signpos;
         case T_STRING:
             return a.vstr == b.vstr && a.strpad == b.strpad && a.cset == b.cset;
@@ -335,6 +327,9 @@ TypeP decodeType(Rd& r, File* f) {
     t->cls = (TClass)(cv & 15);
     u32 bf = (u32)r.u(3);
     t->size = r.u4();
+    if (!t->size) {
+        fail("a datatype has a size of zero");
+    }
     if (t->size > kMaxTypeSize) {
         fail("datatype size too large");   /* a corrupt message: no element is this big */
     }
@@ -346,6 +341,7 @@ TypeP decodeType(Rd& r, File* f) {
             if (t->cls == T_BITS) {
                 t->sign = false;
             }
+            t->pad = (bf >> 1) & 3;
             t->bitoff = r.u2();
             t->prec = r.u2();
             break;
@@ -410,9 +406,9 @@ TypeP decodeType(Rd& r, File* f) {
                     u64 n = 1;
                     for (size_t k = 0; k < ad.size(); k++) {
                         n *= ad[k];
-                    }
-                    if (fl.type->size && n > kMaxTypeSize / fl.type->size) {
-                        fail("datatype size too large");
+                        if (n > kMaxTypeSize / std::max<size_t>(1, fl.type->size)) {
+                            fail("datatype size too large");
+                        }
                     }
                     a->size = (size_t)(n * fl.type->size);
                     fl.type = a;
@@ -533,6 +529,25 @@ TypeP decodeTypeMsg(const Bytes& raw, u8 msgflags, File* f) {
     return decodeType(r, f);
 }
 
+/* The 24 class bits of a datatype message. Numbers keep their byte order in bit 0 and the fill of
+   their unused bits above it; the other classes each have a layout of their own. */
+static u32 classBits(const Type& t) {
+    const u32 order = t.be;
+    const u32 count = (u32)t.fields.size();
+    const u32 tag = (u32)(t.tag.size() / 8 + 1) * 8;    // with its end mark, in whole words
+    return t.cls == T_TIME ? order
+           : t.cls == T_BITS ? order + 2 * (t.pad & 3)
+           : t.cls == T_INT ? order + 2 * (t.pad & 3) + (t.sign ? 8 : 0)
+           : t.cls == T_FLOAT ? order + 2 * (t.pad & 7) + 16 * (t.norm & 3) + 256 * t.signpos
+           : t.cls == T_STRING && t.vstr ? 1 + 16 * t.strpad + 256 * t.cset
+           : t.cls == T_STRING ? t.strpad + 16 * t.cset
+           : t.cls == T_OPAQUE ? tag
+           : t.cls == T_COMPOUND || t.cls == T_ENUM ? count
+           : t.cls == T_REF ? t.rtype
+           : t.cls == T_COMPLEX ? 1     // two parts of one type, in rectangular form
+           : 0;
+}
+
 void encodeType(Wr& w, const Type& t) {
     int ver = 1;
     if (t.cls == T_COMPOUND || t.cls == T_ENUM || t.cls == T_ARRAY) {
@@ -540,49 +555,8 @@ void encodeType(Wr& w, const Type& t) {
     } else if (t.cls == T_COMPLEX) {
         ver = 5;
     }
-    u32 bf = 0;
-    int cls = t.cls;
-    if (t.cls == T_STRING && t.vstr) {
-        cls = T_VLEN;
-        bf = 1 | (t.strpad << 4) | (t.cset << 8);
-    }
-    switch (t.cls) {
-        case T_INT:
-            bf = (t.be ? 1 : 0) | (t.sign ? 8 : 0);
-            break;
-        case T_BITS:
-        case T_TIME:
-            bf = t.be ? 1 : 0;
-            break;
-        case T_FLOAT:
-            bf = (t.be ? 1 : 0) | ((t.pad & 7) << 1) | ((t.norm & 3) << 4) | (t.signpos << 8);
-            break;
-        case T_STRING:
-            if (!t.vstr) {
-                bf = t.strpad | (t.cset << 4);
-            }
-            break;
-        case T_OPAQUE:
-            bf = (u32)((t.tag.size() + 1 + 7) / 8 * 8);
-            break;
-        case T_COMPOUND:
-        case T_ENUM:
-            bf = (u32)t.fields.size();
-            break;
-        case T_REF:
-            bf = t.rtype;
-            break;
-        case T_COMPLEX:
-            bf = 1;                  // two parts of one type, in rectangular form
-            break;
-        case T_VLEN:
-            bf = 0;
-            break;
-        default:
-            break;
-    }
-    w.u1(cls | (ver << 4));
-    w.u(bf, 3);
+    w.u1((t.cls == T_STRING && t.vstr ? (int)T_VLEN : (int)t.cls) | (ver << 4));
+    w.u(classBits(t), 3);
     w.u4(t.size);
     switch (t.cls) {
         case T_INT:
@@ -604,7 +578,7 @@ void encodeType(Wr& w, const Type& t) {
             break;
         case T_OPAQUE: {
             w.raw(t.tag);
-            w.zeros(bf - t.tag.size());
+            w.zeros(8 - t.tag.size() % 8);
             break;
         }
         case T_COMPOUND:
@@ -671,35 +645,27 @@ static float half2f(u16 h) {
     memcpy(&f, &o, 4);
     return f;
 }
-static u16 f2half(float f) {
-    u32 x;
-    memcpy(&x, &f, 4);
-    u32 s = (x >> 16) & 0x8000;
-    int e = (int)((x >> 23) & 255) - 127 + 15;
-    u32 m = x & 0x7fffff;
-    if (((x >> 23) & 255) == 255) {
+/* rounded to nearest, halfway cases away from zero as libhdf5 does it */
+static u16 halfOf(double d) {
+    u64 x;
+    memcpy(&x, &d, 8);
+    const u32 s = (u32)(x >> 48) & 0x8000;
+    const int e = (int)((x >> 52) & 2047) - 1023 + 15;
+    u64 m = x & ((1ull << 52) - 1);
+    if (e == 2047 - 1023 + 15) {
         return (u16)(s | 0x7c00 | (m ? 0x200 : 0));
     }
     if (e >= 31) {
         return (u16)(s | 0x7c00);
     }
-    if (e <= 0) {
-        if (e < -10) {
-            return (u16)s;
-        }
-        m |= 0x800000;
-        u32 sh = 14 - e;
-        u32 r = m >> sh;
-        if ((m >> (sh - 1)) & 1) {
-            r++;
-        }
-        return (u16)(s | r);
+    if (e < -10) {
+        return (u16)s;
     }
-    u32 r = (s | (e << 10) | (m >> 13));
-    if (m & 0x1000) {
-        r++;
-    }
-    return (u16)r;
+    m |= e > 0 ? 0 : 1ull << 52;
+    const int shift = e > 0 ? 42 : 43 - e;
+    u32 r = (e > 0 ? (u32)e << 10 : 0) + (u32)(m >> shift);
+    r += (u32)(m >> (shift - 1)) & 1;
+    return (u16)(s | r);
 }
 
 template<class D, class S> static inline D clampcv(S v) {
@@ -777,7 +743,7 @@ static int numidx(const Type& t) {
             return 9;
         }
         if (b->size == 2) {
-            return 10;    // half: routed via float
+            return 10;    // half: read as a float, written from a double
         }
     }
     return -1;
@@ -830,6 +796,17 @@ static void setbits(u8* p, int pos, int n, u64 v) {      // into zeros
     }
 }
 
+/* ones in the unused bits of a number, if its type wants them */
+static void fillPad(const Type& t, u8* p) {
+    const int top = t.bitoff + t.prec, all = 8 * (int)t.size;
+    for (int i = 0; (t.pad & 1) && i < t.bitoff; i++) {
+        setbits(p, i, 1, 1);
+    }
+    for (int i = top; (t.pad & 2) && i < all; i++) {
+        setbits(p, i, 1, 1);
+    }
+}
+
 static double unpackFloat(const Type& t, const u8* p) {
     const u64 e = getbits(p, t.epos, t.esize), emax = (1ull << t.esize) - 1;
     const bool explicit1 = t.norm == 0;                  // the leading one is stored
@@ -877,7 +854,8 @@ static void packFloat(const Type& t, double v, u8* p) {
         const double a = std::frexp(std::fabs(v), &ex);  // a in [0.5, 1)
         i64 be = (i64)ex - 1 + t.ebias;
         one = be >= 1;
-        const double s = std::nearbyint(std::ldexp(a, one ? mb + 1 : (int)std::max<i64>(mb + be, -2)));
+        // halfway cases away from zero
+        const double s = std::round(std::ldexp(a, one ? mb + 1 : (int)std::max<i64>(mb + be, -2)));
         m = (u64)s;
         e = one ? (u64)be : 0;
         if (one) {
@@ -950,6 +928,7 @@ static void numconv(const Type& st, const u8* s, size_t ss, const Type& dt, u8* 
                         double v;
                         memcpy(&v, &tmp[i], 8);
                         packFloat(t, v, b);
+                        fillPad(t, b);
                     } else {
                         u64 v = tmp[i];
                         const u64 top = (t.prec == 64 ? 0 : 1ull << t.prec) - 1;
@@ -960,6 +939,7 @@ static void numconv(const Type& st, const u8* s, size_t ss, const Type& dt, u8* 
                             v = std::min(v, top);
                         }
                         setbits(b, t.bitoff, t.prec, v);
+                        fillPad(t, b);
                     }
                     if (t.be) {
                         std::reverse(b, b + t.size);
@@ -1014,18 +994,18 @@ static void numconv(const Type& st, const u8* s, size_t ss, const Type& dt, u8* 
             sp = tmp.data();
             sst = si == 10 ? 4 : sb.size;
         }
-        int s2 = si == 10 ? 8 : si, d2 = di == 10 ? 8 : di;
+        int s2 = si == 10 ? 8 : si, d2 = di == 10 ? 9 : di;
         u8* dp = d + o * ds;
         if (di == 10 || dswap) {
-            size_t esz = di == 10 ? 4 : db.size;
+            size_t esz = di == 10 ? 8 : db.size;
             tmp2.resize(m * esz);
             NUMTAB[s2][d2](sp, sst, &tmp2[0], esz, m);
             for (size_t i = 0; i < m; i++) {
                 u8* q = dp + i * ds;
                 if (di == 10) {
-                    float f;
-                    memcpy(&f, &tmp2[i * 4], 4);
-                    u16 h = f2half(f);
+                    double v;
+                    memcpy(&v, &tmp2[i * 8], 8);
+                    u16 h = halfOf(v);
                     q[dswap ? 1 : 0] = (u8)h;
                     q[dswap ? 0 : 1] = (u8)(h >> 8);
                 } else {
@@ -1081,7 +1061,7 @@ bool convertible(const Type& a, const Type& b) {
         return true;
     }
     if (a.cls == T_ARRAY && b.cls == T_ARRAY) {
-        return convertible(*a.base, *b.base);
+        return a.adims == b.adims && convertible(*a.base, *b.base);
     }
     if (a.cls == T_VLEN && b.cls == T_VLEN) {
         return convertible(*a.base, *b.base);
@@ -1182,6 +1162,27 @@ static void cvt(Ctx& c, const Type& st, const u8* s, size_t ss, const Type& dt, 
         }
         return;
     }
+    if (st.cls == T_BITS && dt.cls == T_BITS) {         // the low bits, not a number
+        const int bits = std::min(st.prec, dt.prec);
+        Bytes a(st.size), b(dt.size);
+        for (size_t i = 0; i < n; i++) {
+            memcpy(a.data(), s + i * ss, st.size);
+            std::fill(b.begin(), b.end(), 0);
+            if (st.be) {
+                std::reverse(a.begin(), a.end());
+            }
+            for (int k = 0; k < bits; k += 64) {
+                const int w = std::min(64, bits - k);
+                setbits(b.data(), dt.bitoff + k, w, getbits(a.data(), st.bitoff + k, w));
+            }
+            fillPad(dt, b.data());
+            if (dt.be) {
+                std::reverse(b.begin(), b.end());
+            }
+            memcpy(d + i * ds, b.data(), dt.size);
+        }
+        return;
+    }
     if (isnum(st) && isnum(dt)) {
         numconv(st, s, ss, dt, d, ds, n);
         return;
@@ -1275,13 +1276,12 @@ static void cvt(Ctx& c, const Type& st, const u8* s, size_t ss, const Type& dt, 
         return;
     }
     if (st.cls == T_ARRAY && dt.cls == T_ARRAY) {
+        if (st.adims != dt.adims) {
+            fail("no conversion between arrays of different shapes");
+        }
         u64 m = 1;
         for (size_t k = 0; k < st.adims.size(); k++) {
             m *= st.adims[k];
-        }
-        u64 m2 = dt.size / dt.base->size;
-        if (m2 < m) {
-            m = m2;
         }
         for (size_t i = 0; i < n; i++) {
             cvt(c, *st.base, s + i * ss, st.base->size, *dt.base, d + i * ds, dt.base->size, (size_t)m);
@@ -1298,6 +1298,9 @@ static void cvt(Ctx& c, const Type& st, const u8* s, size_t ss, const Type& dt, 
             if (c.sf) {
                 vlenRead(c, q, len, obj);
                 src = obj.data();
+                if (len > obj.size() / std::max<size_t>(1, st.base->size)) {
+                    fail("a list is longer than its object in the heap");
+                }
             } else {
                 hvl h;
                 memcpy(&h, q, sizeof(h));
@@ -1323,7 +1326,7 @@ static void cvt(Ctx& c, const Type& st, const u8* s, size_t ss, const Type& dt, 
         }
         return;
     }
-    if (st.cls == dt.cls && (st.cls == T_OPAQUE || st.cls == T_REF || st.cls == T_BITS || st.cls == T_TIME)) {
+    if (st.cls == dt.cls && (st.cls == T_OPAQUE || st.cls == T_REF || st.cls == T_TIME)) {
         size_t m = std::min(st.size, dt.size);
         for (size_t i = 0; i < n; i++) {
             memcpy(d + i * ds, s + i * ss, m);

@@ -390,6 +390,9 @@ nh5_t nh5_open(const char* path, const char* mode) {
         e.file = createFile(path, m == "x", 0);
         e.intent = 1;
     } else {
+        if (m != "r" && m != "r+" && m != "a") {
+            fail("unknown mode '%s'", m.c_str());
+        }
         e.file = openFile(path, m == "r+" || m == "a");
         e.intent = e.file->rw ? 1 : 0;
     }
@@ -783,6 +786,20 @@ int nh5_shape(nh5_t h, uint64_t* dims, uint64_t* maxdims) {
     NH5_CATCH("nh5_shape", -1)
 }
 
+/* rank 0 is a scalar, -2 a null shape (the codes of nh5_shape) */
+static Shape shapeOf(int rank, const uint64_t* dims, const uint64_t* maxdims) {
+    Shape s;
+    if (rank > 32 || (rank < 0 && rank != -2)) {
+        fail("rank %d is not between 0 and 32", rank);
+    }
+    s.cls = rank > 0 ? 2 : rank == 0 ? 1 : 0;
+    if (rank > 0) {
+        s.dims.assign(dims, dims + rank);
+        s.maxdims.assign(maxdims ? maxdims : dims, (maxdims ? maxdims : dims) + rank);
+    }
+    return s;
+}
+
 nh5_t nh5_create(nh5_t loc, const char* path, nh5_t type, int rank, const uint64_t* dims,
                  const uint64_t* maxdims, const nh5_create_opts* o) {
     NH5_TRY
@@ -790,12 +807,7 @@ nh5_t nh5_create(nh5_t loc, const char* path, nh5_t type, int rank, const uint64
     NodeP n;
     Ent& e = locOf(loc, f, n);
     TypeP t = typeOf(type);
-    Shape sp;
-    sp.cls = rank ? 2 : 1;
-    for (int i = 0; i < rank; i++) {
-        sp.dims.push_back(dims[i]);
-        sp.maxdims.push_back(maxdims ? maxdims[i] : dims[i]);
-    }
+    const Shape sp = shapeOf(rank, dims, maxdims);
     DCreate opt;
     if (o) {
         opt.layout = o->layout;
@@ -878,7 +890,11 @@ static Shape boxSel(const Shape& base, const uint64_t* start, const uint64_t* co
         sl.stride.push_back(stride ? stride[i] : 1);
         sl.count.push_back(count ? count[i] : s.dims[i] - sl.start[i]);
         sl.block.push_back(1);
-        if (sl.start[i] + (sl.count[i] ? (sl.count[i] - 1) * sl.stride[i] + 1 : 0) > s.dims[i]) {
+        if (!sl.stride[i]) {
+            fail("a stride cannot be zero");
+        }
+        const u64 room = s.dims[i] >= sl.start[i] ? s.dims[i] - sl.start[i] : 0;    // from the start on
+        if (sl.start[i] > s.dims[i] || (sl.count[i] && (!room || sl.count[i] - 1 > (room - 1) / sl.stride[i]))) {
             fail("selection exceeds the extent in dimension %d", i);
         }
     }
@@ -956,12 +972,7 @@ nh5_t nh5_create_virtual(nh5_t loc, const char* path, nh5_t type, int rank, cons
         opt.fill.assign((const u8*)fill, (const u8*)fill + t->size);
         opt.filltype = t;
     }
-    Shape sp;
-    sp.cls = rank ? 2 : 1;
-    for (int i = 0; i < rank; i++) {
-        sp.dims.push_back(dims[i]);
-        sp.maxdims.push_back(maxdims ? maxdims[i] : dims[i]);
-    }
+    const Shape sp = shapeOf(rank, dims, maxdims);
     auto select = [](Shape & s, const uint64_t* start, const uint64_t* count, const uint64_t* stride) {
         if (!start && !count) {
             return;
@@ -1085,14 +1096,11 @@ int nh5_attr_write(nh5_t node, const char* name, nh5_t type, int rank, const uin
     if (mt->named != UNDEF && mt->nfile == f) {
         a.type = TypeP(new Type(*a.type));
         a.type->named = mt->named;
+        a.type->nfile = f;
     } else if (a.type == mt) {
         a.type = clone(mt);
     }
-    a.shape.cls = rank ? 2 : 1;
-    for (int i = 0; i < rank; i++) {
-        a.shape.dims.push_back(dims[i]);
-    }
-    a.shape.maxdims = a.shape.dims;
+    a.shape = shapeOf(rank, dims, nullptr);
     u64 np = a.shape.npoints();
     a.data.assign((size_t)(np * a.type->size), 0);
     Conv c;
