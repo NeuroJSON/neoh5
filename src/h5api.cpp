@@ -43,6 +43,14 @@ static herr_t defaultPrinter(hid_t, void*) {
 }
 
 /* ================================================================ helpers */
+/* the file that an object belongs to */
+static File* fileOf(hid_t id) {
+    File* f = ent(id)->file.get();
+    if (!f) {
+        fail("the object is not in a file");
+    }
+    return f;
+}
 static Shape& space(hid_t id) {
     return *ent(id, NH5_SHAPE)->shape;
 }
@@ -56,6 +64,18 @@ static hid_t newType(const TypeP& t) {
     e.type = t;
     return newId(NH5_TYPE, e);
 }
+/* the type of a dataset or an attribute, which is an object of the file if it has a name there */
+static hid_t storedTypeId(const TypeP& t) {
+    t->locked = t->named != UNDEF;
+    const hid_t id = newType(t);
+    if (t->locked && t->nfile) {
+        File* f = (File*)t->nfile;
+        ent(id)->file = f->shared_from_this();
+        ent(id)->node = f->node(t->named);
+    }
+    return id;
+}
+
 static TypeP mutableType(hid_t id) {
     TypeP t = typeOf(id);
     if (t->locked) {
@@ -65,6 +85,34 @@ static TypeP mutableType(hid_t id) {
 }
 
 /* property lists: class ids (9<<40|k), default lists (10<<40|k), user lists */
+static bool sameList(const PList& a, const PList& b) {
+    const DCreate& x = a.dc, &y = b.dc;
+    bool eq = a.chunk == b.chunk && a.userblock == b.userblock && a.libver_lo == b.libver_lo && a.libver_hi == b.libver_hi
+              && a.mkparents == b.mkparents && a.cset == b.cset && a.linkorder == b.linkorder && a.track_times == b.track_times
+              && a.fclose == b.fclose && a.symk_i == b.symk_i && a.symk_l == b.symk_l && a.istorek == b.istorek
+              && a.copyflags == b.copyflags && a.rdcc_nslots == b.rdcc_nslots && a.rdcc_nbytes == b.rdcc_nbytes
+              && a.rdcc_w0 == b.rdcc_w0 && a.sieve == b.sieve && a.buffer == b.buffer && a.align_th == b.align_th && a.align == b.align
+              && a.driver == b.driver && a.core_inc == b.core_inc && a.core_backing == b.core_backing
+              && a.maxcompact == b.maxcompact && a.mindense == b.mindense && a.amaxcompact == b.amaxcompact
+              && a.amindense == b.amindense && a.vview == b.vview && a.vgap == b.vgap && a.vprefix == b.vprefix;
+    eq = eq && x.layout == y.layout && x.fill == y.fill && x.nofill == y.nofill && !x.filltype == !y.filltype
+         && (!x.filltype || same(*x.filltype, *y.filltype)) && x.alloct == y.alloct && x.fillt == y.fillt
+         && x.attrorder == y.attrorder && x.filters.size() == y.filters.size() && x.vmaps.size() == y.vmaps.size();
+    for (size_t i = 0; eq && i < x.filters.size(); i++) {
+        eq = x.filters[i].id == y.filters[i].id && x.filters[i].flags == y.filters[i].flags && x.filters[i].cd == y.filters[i].cd;
+    }
+    for (size_t i = 0; eq && i < x.vmaps.size(); i++) {
+        const VMap& m = x.vmaps[i], &n = y.vmaps[i];
+        eq = m.file == n.file && m.dset == n.dset && encodeSel(m.src, true) == encodeSel(n.src, true)
+             && encodeSel(m.dst, true) == encodeSel(n.dst, true);
+    }
+    return eq;
+}
+
+static int attrOrderOf(const Node& n) {
+    return n.ver > 1 ? (n.oflags >> 2) & 3 : 0;
+}
+
 static int pclassOf(hid_t id) {
     if ((id >> 40) == 9 || (id >> 40) == 10) {
         int k = (int)(id & 0xffff);
@@ -388,12 +436,12 @@ htri_t H5Fis_accessible(const char* name, hid_t) {
 }
 ssize_t H5Fget_name(hid_t obj, char* name, size_t size) {
     H5_TRY
-    return putName(ent(obj)->file->path, name, size);
+    return putName(fileOf(obj)->path, name, size);
     H5_END(-1)
 }
 herr_t H5Fget_filesize(hid_t fid, hsize_t* size) {
     H5_TRY
-    File* f = ent(fid)->file.get();
+    File* f = fileOf(fid);
     *size = std::max<u64>(f->fileSize(), f->base + f->eof);
     return 0;
     H5_END(-1)
@@ -412,7 +460,7 @@ static bool typeMatch(int kind, unsigned types) {
 static std::vector<hid_t> objIds(hid_t fid, unsigned types) {
     File* f = nullptr;
     if (fid != (hid_t)H5F_OBJ_ALL) {
-        f = ent(fid)->file.get();
+        f = fileOf(fid);
     }
     std::vector<hid_t> out;
     forEachId([&](nh5_t id, Ent & e) {
@@ -478,12 +526,15 @@ herr_t H5Funmount(hid_t, const char*) {
     fail("mounting files is not supported");
     H5_END(-1)
 }
-herr_t H5Fclear_elink_file_cache(hid_t) {
+herr_t H5Fclear_elink_file_cache(hid_t id) {
+    H5_TRY
+    ent(id, NH5_FILE);
     return 0;
+    H5_END(-1)
 }
 herr_t H5Fget_fileno(hid_t fid, unsigned long* no) {
     H5_TRY
-    *no = fileno(ent(fid)->file.get());
+    *no = fileno(fileOf(fid));
     return 0;
     H5_END(-1)
 }
@@ -509,17 +560,8 @@ static hid_t newGroup(hid_t loc, const char* name, bool parents, const PList* gc
         fail("no write intent on file");
     }
     g = f->newNode(160);
-    makeGroup(*g);
-    if (gcpl && gcpl->track_corder) {
-        Msg* m = g->find(M_LINFO);
-        Wr w;
-        w.u1(0);
-        w.u1(1);
-        w.u8_(0);
-        w.addr(UNDEF);
-        w.addr(UNDEF);
-        m->data = w.b;
-    }
+    makeGroup(*g, gcpl ? gcpl->linkorder : 0);
+    orderAttrs(*g, gcpl ? gcpl->dc.attrorder : 0);
     if (name) {
         Link l;
         l.name = leaf;
@@ -567,16 +609,20 @@ herr_t H5Gclose(hid_t g) {
 herr_t H5Gflush(hid_t g) {
     return H5Fflush(g, H5F_SCOPE_LOCAL);
 }
-herr_t H5Grefresh(hid_t) {
+herr_t H5Grefresh(hid_t id) {
+    H5_TRY
+    ent(id, NH5_GROUP);
     return 0;
+    H5_END(-1)
 }
 hid_t H5Gget_create_plist(hid_t g) {
     H5_TRY
     Ent* e = ent(g, NH5_GROUP);
     PList p;
     if (Msg* m = e->node->find(M_LINFO)) {
-        p.track_corder = m->data.size() > 1 && (m->data[1] & 1);
+        p.linkorder = m->data.size() > 1 ? m->data[1] & 3 : 0;
     }
+    p.dc.attrorder = attrOrderOf(*e->node);
     return newPL(9, &p);
     H5_END(-1)
 }
@@ -590,7 +636,7 @@ static void ginfo(Node& g, H5G_info_t* gi) {
         r.u1();
         u8 fl = r.u1();
         if (fl & 1) {
-            r.u8_();
+            gi->max_corder = (int64_t)r.u8_();
         }
         if (r.addr() != UNDEF) {
             gi->storage_type = H5G_STORAGE_TYPE_DENSE;
@@ -598,10 +644,6 @@ static void ginfo(Node& g, H5G_info_t* gi) {
     }
     std::vector<Link> v = listLinks(g);
     gi->nlinks = v.size();
-    gi->max_corder = 0;
-    for (size_t i = 0; i < v.size(); i++) {
-        gi->max_corder = std::max<int64_t>(gi->max_corder, v[i].corder + 1);
-    }
 }
 herr_t H5Gget_info(hid_t loc, H5G_info_t* gi) {
     H5_TRY
@@ -710,7 +752,7 @@ herr_t H5Gget_objinfo(hid_t loc, const char* name, hbool_t follow, H5G_stat_t* s
     if (st) {
         st->fileno[0] = fileno(f);
         st->objno[0] = (unsigned long)n->addr;
-        st->nlink = n->nref;
+        st->nlink = n->refs();
         st->type = n->kind() == N_GROUP ? H5G_GROUP : n->kind() == N_DATASET ? H5G_DATASET : n->kind() == N_TYPE ? H5G_TYPE : H5G_UNKNOWN;
         st->ohdr.nmesgs = (unsigned)n->msgs.size();
         st->ohdr.nchunks = (unsigned)n->blocks.size();
@@ -805,7 +847,7 @@ static hid_t newDataset(hid_t loc, const char* name, hid_t tid, hid_t sid, hid_t
     TypeP t = typeOf(tid);
     Shape sp = extentOf(space(sid));
     DCreate opt = dcOf(plOf(dcpl));
-    if (opt.layout != 2) {
+    if (opt.layout != 2 && opt.layout != 3) {
         for (size_t d = 0; d < sp.maxdims.size(); d++)
             if (sp.maxdims[d] != sp.dims[d]) {
                 fail("extendible datasets require a chunked layout");
@@ -819,6 +861,7 @@ static hid_t newDataset(hid_t loc, const char* name, hid_t tid, hid_t sid, hid_t
         l.addr = dn->addr;
         addLink(*parent, l);
     }
+    d->refreshVirtual();            // the extent that its sources give it
     Ent de;
     de.file = f->shared_from_this();
     de.node = dn;
@@ -934,8 +977,7 @@ hid_t H5Dget_type(hid_t did) {
     TypeP t = mtypeOfFile(e->ds->ftype);
     t->named = e->ds->ftype->named;
     t->nfile = e->ds->ftype->nfile;
-    t->locked = t->named != UNDEF;
-    return newType(t);
+    return storedTypeId(t);
     H5_END(-1)
 }
 hid_t H5Dget_create_plist(hid_t did) {
@@ -948,6 +990,8 @@ hid_t H5Dget_create_plist(hid_t did) {
     p.dc.vmaps = d.vmaps;
     p.dc.alloct = d.alloct;
     p.dc.fillt = d.fillt;
+    p.dc.nofill = d.fillundef;
+    p.dc.attrorder = attrOrderOf(*d.node);
     if (d.fillset) {
         p.dc.fill = d.fill.empty() ? Bytes(d.ftype->size, 0) : d.fill;
         p.dc.filltype = d.ftype;
@@ -1116,8 +1160,11 @@ herr_t H5Dflush(hid_t did) {
     return 0;
     H5_END(-1)
 }
-herr_t H5Drefresh(hid_t) {
+herr_t H5Drefresh(hid_t id) {
+    H5_TRY
+    ent(id, NH5_DATASET);
     return 0;
+    H5_END(-1)
 }
 static std::vector<std::pair<std::vector<u64>, Chunk> > chunkList(Dataset& d) {
     if (d.st.cls != 2) {
@@ -1197,6 +1244,12 @@ herr_t H5Dget_chunk_storage_size(hid_t did, const hsize_t* off, hsize_t* nb) {
     H5_TRY
     haddr_t a;
     unsigned m;
+    const std::vector<u64>& dims = ent(did, NH5_DATASET)->ds->space.dims;
+    for (size_t d = 0; d < dims.size(); d++) {
+        if (off[d] >= dims[d]) {
+            fail("the chunk is outside the dataset");
+        }
+    }
     if (H5Dget_chunk_info_by_coord(did, off, &m, &a, nb) < 0) {
         return -1;
     }
@@ -1424,7 +1477,13 @@ static void selectSlab(Shape& s, H5S_seloper_t op, const hsize_t start[], const 
             fail("hyperslab blocks overlap");
         }
     }
-    if (op == H5S_SELECT_SET) {
+    if (op == H5S_SELECT_SET || (op == H5S_SELECT_AND && s.sel == SEL_ALL)) {
+        for (int i = 0; i < r; i++) {
+            if (!sl.count[i] || !sl.block[i]) {
+                s.selectNone();
+                return;
+            }
+        }
         sl.op = OP_SET;
         s.sel = SEL_HYPER;
         s.slabs.assign(1, sl);
@@ -1438,6 +1497,9 @@ static void selectSlab(Shape& s, H5S_seloper_t op, const hsize_t start[], const 
         fail("cannot combine a hyperslab with a point selection");
     }
     if (s.sel == SEL_ALL) {
+        if (op == H5S_SELECT_OR) {
+            return;
+        }
         Slab a;
         a.op = OP_SET;
         a.start.assign(r, 0);
@@ -1456,6 +1518,9 @@ static void selectSlab(Shape& s, H5S_seloper_t op, const hsize_t start[], const 
         return;
     }
     s.slabs.push_back(sl);
+    if (op != H5S_SELECT_OR && !s.nselected()) {
+        s.selectNone();
+    }
 }
 herr_t H5Sselect_hyperslab(hid_t sid, H5S_seloper_t op, const hsize_t start[], const hsize_t stride[], const hsize_t count[], const hsize_t block[]) {
     H5_TRY
@@ -1532,15 +1597,18 @@ herr_t H5Sget_select_bounds(hid_t sid, hsize_t start[], hsize_t end[]) {
 hssize_t H5Sget_select_hyper_nblocks(hid_t sid) {
     H5_TRY
     Shape& s = space(sid);
-    if (s.sel != SEL_HYPER && s.sel != SEL_ALL) {
+    if (s.sel != SEL_HYPER) {
         fail("not a hyperslab selection");
     }
-    return (hssize_t)(hyperBlocks(s).size() / (2 * std::max(1, s.rank())));
+    return (hssize_t)(hyperBlocks(s).size() / (2 * s.rank()));
     H5_END(-1)
 }
 herr_t H5Sget_select_hyper_blocklist(hid_t sid, hsize_t sb, hsize_t nb, hsize_t buf[]) {
     H5_TRY
     Shape& s = space(sid);
+    if (s.sel != SEL_HYPER) {
+        fail("not a hyperslab selection");
+    }
     std::vector<u64> b = hyperBlocks(s);
     size_t w = 2 * s.rank();
     for (hsize_t i = 0; i < nb && (sb + i) * w < b.size(); i++)
@@ -1573,12 +1641,12 @@ herr_t H5Sget_select_elem_pointlist(hid_t sid, hsize_t sp, hsize_t np, hsize_t b
 htri_t H5Sis_regular_hyperslab(hid_t sid) {
     H5_TRY
     Shape& s = space(sid);
-    return s.sel == SEL_HYPER && s.slabs.size() == 1;
+    return s.sel == SEL_HYPER && simplified(s).slabs.size() == 1;
     H5_END(-1)
 }
 htri_t H5Sget_regular_hyperslab(hid_t sid, hsize_t st[], hsize_t sd[], hsize_t ct[], hsize_t bk[]) {
     H5_TRY
-    Shape& s = space(sid);
+    const Shape s = simplified(space(sid));
     if (!(s.sel == SEL_HYPER && s.slabs.size() == 1)) {
         fail("not a regular hyperslab");
     }
@@ -1602,25 +1670,7 @@ htri_t H5Sget_regular_hyperslab(hid_t sid, hsize_t st[], hsize_t sd[], hsize_t c
 }
 htri_t H5Sselect_shape_same(hid_t a, hid_t b) {
     H5_TRY
-    Shape& x = space(a);
-    Shape& y = space(b);
-    if (x.nselected() != y.nselected()) {
-        return 0;
-    }
-    std::vector<u64> s1, c1, s2, c2;
-    if (x.box(s1, c1) && y.box(s2, c2)) {
-        std::vector<u64> p, q;
-        for (size_t i = 0; i < c1.size(); i++)
-            if (c1[i] != 1) {
-                p.push_back(c1[i]);
-            }
-        for (size_t i = 0; i < c2.size(); i++)
-            if (c2[i] != 1) {
-                q.push_back(c2[i]);
-            }
-        return p == q;
-    }
-    return 1;
+    return sameShape(space(a), space(b));
     H5_END(-1)
 }
 
@@ -1720,6 +1770,35 @@ size_t H5Tget_size(hid_t id) {
     return typeOf(id)->size;
     H5_END(0)
 }
+/* the bits that a number uses, and its size: no smaller than they need */
+static void placeBits(Type& t, u64 prec, u64 off, size_t size) {
+    if (!prec || size > 16 || prec > 128 || off > 128) {
+        fail("a number cannot have %llu bits in %zu bytes", (unsigned long long)prec, size);
+    }
+    if (t.cls == T_FLOAT && (t.signpos >= prec || t.epos + (u64)t.esize > prec || t.mpos + (u64)t.msize > prec)) {
+        fail("the fields of a floating-point number do not fit %llu bits: change them first", (unsigned long long)prec);
+    }
+    t.prec = (u16)prec;
+    t.bitoff = (u16)off;
+    t.size = std::max<size_t>(size, (size_t)(prec + off + 7) / 8);
+}
+
+static TypeP numberType(hid_t id, bool change) {
+    TypeP t = change ? mutableType(id) : typeOf(id);
+    if (t->cls != T_INT && t->cls != T_BITS && t->cls != T_FLOAT) {
+        fail("not a number or bit field datatype");
+    }
+    return t;
+}
+
+static TypeP floatType(hid_t id, bool change) {
+    TypeP t = numberType(id, change);
+    if (t->cls != T_FLOAT) {
+        fail("not a floating-point datatype");
+    }
+    return t;
+}
+
 herr_t H5Tset_size(hid_t id, size_t size) {
     H5_TRY
     TypeP t = mutableType(id);
@@ -1739,27 +1818,49 @@ herr_t H5Tset_size(hid_t id, size_t size) {
         if (size == H5T_VARIABLE) {
             fail("only strings can be variable length");
         }
-        t->size = size;
-        t->prec = (u16)(8 * size);
+        if (!size) {
+            fail("the size must be positive");
+        }
+        if (t->cls == T_OPAQUE) {
+            t->size = size;
+        } else {
+            const u64 bits = 8 * (u64)size;     // fewer bytes: as many of the bits as they hold
+            placeBits(*t, std::min<u64>(t->prec, bits), t->bitoff + (u64)t->prec > bits ? bits - std::min<u64>(t->prec, bits) : t->bitoff, size);
+        }
     } else if (t->cls == T_FLOAT) {
-        TypeP n = mkfloat((int)size, t->be);
-        *t = *n;
+        if (size == H5T_VARIABLE || !size) {
+            fail("not a size for a number");
+        }
+        placeBits(*t, std::min<u64>(t->prec, 8 * (u64)size), 0, size);
     } else {
         fail("cannot change the size of this datatype");
     }
     return 0;
     H5_END(-1)
 }
+static H5T_order_t orderOf(const Type& t) {
+    if (t.base) {
+        return orderOf(*t.base);
+    }
+    if (t.cls == T_COMPOUND) {
+        H5T_order_t all = H5T_ORDER_NONE;
+        for (const Field& f : t.fields) {
+            const H5T_order_t o = orderOf(*f.type);
+            if (o != H5T_ORDER_NONE && o != all) {
+                all = all == H5T_ORDER_NONE ? o : H5T_ORDER_MIXED;
+            }
+        }
+        return all;
+    }
+    if (t.cls == T_OPAQUE || t.cls == T_REF || (t.cls == T_STRING && !t.vstr)) {
+        return H5T_ORDER_NONE;
+    }
+    return t.be ? H5T_ORDER_BE : H5T_ORDER_LE;
+}
+
 H5T_order_t H5Tget_order(hid_t id) {
     H5_TRY
-    TypeP t = typeOf(id);
-    if (t->cls == T_INT || t->cls == T_FLOAT || t->cls == T_BITS || t->cls == T_TIME) {
-        return t->be ? H5T_ORDER_BE : H5T_ORDER_LE;
-    }
-    if (t->cls == T_ENUM) {
-        return t->base->be ? H5T_ORDER_BE : H5T_ORDER_LE;
-    }
-    return H5T_ORDER_NONE;
+    return orderOf(*typeOf(id));
     H5_END(H5T_ORDER_ERROR)
 }
 herr_t H5Tset_order(hid_t id, H5T_order_t o) {
@@ -1772,14 +1873,11 @@ herr_t H5Tset_order(hid_t id, H5T_order_t o) {
         return 0;
     }
     if (t->cls == T_ENUM) {
-        bool be = o == H5T_ORDER_BE;
-        if (t->base->be != be) {
-            for (size_t i = 0; i < t->evals.size(); i++) {
-                std::reverse(t->evals[i].begin(), t->evals[i].end());
-            }
+        if (!t->evals.empty()) {
+            fail("the byte order has to be set before the members are added");
         }
         t->base = clone(t->base);
-        t->base->be = be;
+        t->base->be = o == H5T_ORDER_BE;
         return 0;
     }
     t->be = o == H5T_ORDER_BE;
@@ -1794,43 +1892,47 @@ size_t H5Tget_precision(hid_t id) {
 }
 herr_t H5Tset_precision(hid_t id, size_t p) {
     H5_TRY
-    TypeP t = mutableType(id);
-    if (p != 8 * t->size) {
-        fail("NeoH5 only supports full-precision numbers");
-    }
-    t->prec = (u16)p;
+    TypeP t = numberType(id, true);
+    const u64 bits = 8 * (u64)t->size;
+    placeBits(*t, p, p + t->bitoff <= bits ? t->bitoff : (p <= bits ? bits - p : 0), t->size);
     return 0;
     H5_END(-1)
 }
 int H5Tget_offset(hid_t id) {
     H5_TRY
-    return typeOf(id)->bitoff;
+    return numberType(id, false)->bitoff;
     H5_END(-1)
 }
 herr_t H5Tset_offset(hid_t id, size_t o) {
     H5_TRY
-    if (o) {
-        fail("NeoH5 only supports a bit offset of zero");
-    }
-    mutableType(id)->bitoff = 0;
+    TypeP t = numberType(id, true);
+    placeBits(*t, t->prec, o, t->size);
     return 0;
     H5_END(-1)
 }
 herr_t H5Tget_pad(hid_t id, H5T_pad_t* lsb, H5T_pad_t* msb) {
     H5_TRY
-    typeOf(id);
+    const u8 pad = numberType(id, false)->pad;
     if (lsb) {
-        *lsb = H5T_PAD_ZERO;
+        *lsb = pad & 1 ? H5T_PAD_ONE : H5T_PAD_ZERO;
     }
     if (msb) {
-        *msb = H5T_PAD_ZERO;
+        *msb = pad & 2 ? H5T_PAD_ONE : H5T_PAD_ZERO;
     }
     return 0;
     H5_END(-1)
 }
-herr_t H5Tset_pad(hid_t id, H5T_pad_t, H5T_pad_t) {
+static u8 padBit(H5T_pad_t p) {
+    if (p != H5T_PAD_ZERO && p != H5T_PAD_ONE) {
+        fail("unused bits can only be zeros or ones");
+    }
+    return p == H5T_PAD_ONE;
+}
+
+herr_t H5Tset_pad(hid_t id, H5T_pad_t lsb, H5T_pad_t msb) {
     H5_TRY
-    mutableType(id);
+    TypeP t = numberType(id, true);
+    t->pad = (u8)((t->pad & 4) | padBit(lsb) | padBit(msb) << 1);
     return 0;
     H5_END(-1)
 }
@@ -1882,7 +1984,11 @@ herr_t H5Tget_fields(hid_t id, size_t* spos, size_t* epos, size_t* esize, size_t
 }
 herr_t H5Tset_fields(hid_t id, size_t spos, size_t epos, size_t esize, size_t mpos, size_t msize) {
     H5_TRY
-    TypeP t = mutableType(id);
+    TypeP t = floatType(id, true);
+    if (spos >= t->prec || epos + esize > t->prec || mpos + msize > t->prec || !esize || !msize || (epos < mpos + msize && mpos < epos + esize)
+            || (spos >= epos && spos < epos + esize) || (spos >= mpos && spos < mpos + msize)) {
+        fail("these fields overlap or do not fit the number");
+    }
     t->signpos = (u8)spos;
     t->epos = (u8)epos;
     t->esize = (u8)esize;
@@ -1893,36 +1999,36 @@ herr_t H5Tset_fields(hid_t id, size_t spos, size_t epos, size_t esize, size_t mp
 }
 size_t H5Tget_ebias(hid_t id) {
     H5_TRY
-    return typeOf(id)->ebias;
+    return floatType(id, false)->ebias;
     H5_END(0)
 }
 herr_t H5Tset_ebias(hid_t id, size_t b) {
     H5_TRY
-    mutableType(id)->ebias = (u32)b;
+    floatType(id, true)->ebias = (u32)b;
     return 0;
     H5_END(-1)
 }
 H5T_norm_t H5Tget_norm(hid_t id) {
     H5_TRY
-    int n = typeOf(id)->norm;
+    int n = floatType(id, false)->norm;
     return n == 2 ? H5T_NORM_IMPLIED : (n == 1 ? H5T_NORM_MSBSET : H5T_NORM_NONE);
     H5_END(H5T_NORM_ERROR)
 }
 herr_t H5Tset_norm(hid_t id, H5T_norm_t n) {
     H5_TRY
-    mutableType(id)->norm = n == H5T_NORM_IMPLIED ? 2 : (n == H5T_NORM_MSBSET ? 1 : 0);
+    floatType(id, true)->norm = n == H5T_NORM_IMPLIED ? 2 : (n == H5T_NORM_MSBSET ? 1 : 0);
     return 0;
     H5_END(-1)
 }
 H5T_pad_t H5Tget_inpad(hid_t id) {
     H5_TRY
-    typeOf(id);
-    return H5T_PAD_ZERO;
+    return floatType(id, false)->pad & 4 ? H5T_PAD_ONE : H5T_PAD_ZERO;
     H5_END(H5T_PAD_ERROR)
 }
-herr_t H5Tset_inpad(hid_t id, H5T_pad_t) {
+herr_t H5Tset_inpad(hid_t id, H5T_pad_t p) {
     H5_TRY
-    mutableType(id);
+    TypeP t = floatType(id, true);
+    t->pad = (u8)((t->pad & 3) | padBit(p) << 2);
     return 0;
     H5_END(-1)
 }
@@ -1987,7 +2093,11 @@ static const Field& member(const TypeP& t, unsigned i) {
 }
 H5T_class_t H5Tget_member_class(hid_t id, unsigned i) {
     H5_TRY
-    return (H5T_class_t)member(typeOf(id), i).type->cls;
+    TypeP t = typeOf(id);
+    if (t->cls != T_COMPOUND) {
+        fail("not a compound datatype");
+    }
+    return (H5T_class_t)member(t, i).type->cls;
     H5_END(H5T_NO_CLASS)
 }
 char* H5Tget_member_name(hid_t id, unsigned i) {
@@ -2209,7 +2319,7 @@ hid_t H5Tget_native_type(hid_t id, H5T_direction_t) {
     return newType(nativeOf(typeOf(id)));
     H5_END(-1)
 }
-static herr_t commitType(hid_t loc, const char* name, hid_t tid, bool parents) {
+static herr_t commitType(hid_t loc, const char* name, hid_t tid, bool parents, int order = 0) {
     File* f;
     Ent* e;
     std::string leaf;
@@ -2232,11 +2342,8 @@ static herr_t commitType(hid_t loc, const char* name, hid_t tid, bool parents) {
     NodeP n = f->newNode(w.size() + 64);
     n->add(M_DTYPE, w.b, 1);
     Wr ai;
-    ai.u1(0);
-    ai.u1(0);
-    ai.addr(UNDEF);
-    ai.addr(UNDEF);
-    n->add(M_AINFO, ai.b);
+    n->add(M_AINFO, encodeAinfo());
+    orderAttrs(*n, order);
     if (name) {
         Link l;
         l.name = leaf;
@@ -2251,9 +2358,9 @@ static herr_t commitType(hid_t loc, const char* name, hid_t tid, bool parents) {
     ent(tid)->path = name ? joinPath(e->path, name) : "";
     return 0;
 }
-herr_t H5Tcommit2(hid_t loc, const char* name, hid_t tid, hid_t lcpl, hid_t, hid_t) {
+herr_t H5Tcommit2(hid_t loc, const char* name, hid_t tid, hid_t lcpl, hid_t tcpl, hid_t) {
     H5_TRY
-    return commitType(loc, name, tid, plOf(lcpl).mkparents);
+    return commitType(loc, name, tid, plOf(lcpl).mkparents, plOf(tcpl).dc.attrorder);
     H5_END(-1)
 }
 herr_t H5Tcommit1(hid_t loc, const char* name, hid_t tid) {
@@ -2261,9 +2368,9 @@ herr_t H5Tcommit1(hid_t loc, const char* name, hid_t tid) {
     return commitType(loc, name, tid, false);
     H5_END(-1)
 }
-herr_t H5Tcommit_anon(hid_t loc, hid_t tid, hid_t, hid_t) {
+herr_t H5Tcommit_anon(hid_t loc, hid_t tid, hid_t tcpl, hid_t) {
     H5_TRY
-    return commitType(loc, nullptr, tid, false);
+    return commitType(loc, nullptr, tid, false, plOf(tcpl).dc.attrorder);
     H5_END(-1)
 }
 htri_t H5Tcommitted(hid_t id) {
@@ -2291,11 +2398,17 @@ hid_t H5Tget_create_plist(hid_t id) {
     return newPL(11);
     H5_END(-1)
 }
-herr_t H5Tflush(hid_t) {
+herr_t H5Tflush(hid_t id) {
+    H5_TRY
+    typeOf(id);
     return 0;
+    H5_END(-1)
 }
-herr_t H5Trefresh(hid_t) {
+herr_t H5Trefresh(hid_t id) {
+    H5_TRY
+    typeOf(id);
     return 0;
+    H5_END(-1)
 }
 herr_t H5Tset_tag(hid_t id, const char* tag) {
     H5_TRY
@@ -2318,10 +2431,13 @@ char* H5Tget_tag(hid_t id) {
     return s;
     H5_END(nullptr)
 }
-herr_t H5Tconvert(hid_t src, hid_t dst, size_t n, void* buf, void*, hid_t) {
+herr_t H5Tconvert(hid_t src, hid_t dst, size_t n, void* buf, void* bkg, hid_t) {
     H5_TRY
     TypeP s = typeOf(src), d = typeOf(dst);
     Bytes in((u8*)buf, (u8*)buf + n * s->size), out(n * d->size);
+    if (bkg && d->cls == T_COMPOUND) {          // the members that the source does not have
+        memcpy(out.data(), bkg, out.size());
+    }
     Conv c;
     c.run(*s, in.data(), *d, out.data(), n);
     memcpy(buf, out.data(), out.size());
@@ -2361,13 +2477,13 @@ static Attr attrOf(Ent* e) {
     }
     return a;
 }
-static hid_t newAttrId(const Ent& owner, const NodeP& n, const std::string& name) {
+static hid_t newAttrId(const Ent& owner, const NodeP& n, const std::string& name, const char* oname) {
     Ent ae;
     ae.file = n->f->shared_from_this();
     ae.attr.reset(new AttrRef());
     ae.attr->node = n;
     ae.attr->name = name;
-    ae.path = owner.path;
+    ae.path = oname && *oname && strcmp(oname, ".") ? joinPath(owner.path, oname) : owner.path;
     return newId(NH5_ATTR, ae);
 }
 static hid_t createAttr(hid_t loc, const char* oname, const char* name, hid_t tid, hid_t sid) {
@@ -2390,12 +2506,13 @@ static hid_t createAttr(hid_t loc, const char* oname, const char* name, hid_t ti
     }
     if (mt->named != UNDEF && mt->nfile == f) {
         a.type->named = mt->named;
+        a.type->nfile = f;
     }
     a.shape = extentOf(space(sid));
     a.data.assign((size_t)(a.shape.npoints() * a.type->size), 0);
     a.cset = 0;
     putAttr(*n, a);
-    return newAttrId(*e, n, name);
+    return newAttrId(*e, n, name, oname);
 }
 hid_t H5Acreate2(hid_t loc, const char* name, hid_t tid, hid_t sid, hid_t, hid_t) {
     H5_TRY
@@ -2421,7 +2538,7 @@ hid_t H5Aopen_by_name(hid_t loc, const char* oname, const char* name, hid_t, hid
     if (!findAttr(*n, name, a)) {
         fail("can't open attribute '%s'", name);
     }
-    return newAttrId(*e, n, name);
+    return newAttrId(*e, n, name, oname);
     H5_END(-1)
 }
 hid_t H5Aopen(hid_t obj, const char* name, hid_t aapl) {
@@ -2439,7 +2556,7 @@ hid_t H5Aopen_by_idx(hid_t loc, const char* oname, H5_index_t it, H5_iter_order_
     if (n >= v.size()) {
         fail("attribute index out of range");
     }
-    return newAttrId(*e, o, v[(size_t)n].name);
+    return newAttrId(*e, o, v[(size_t)n].name, oname);
     H5_END(-1)
 }
 hid_t H5Aopen_idx(hid_t loc, unsigned idx) {
@@ -2514,8 +2631,8 @@ hid_t H5Aget_type(hid_t id) {
     Attr a = attrOf(attrEnt(id));
     TypeP t = mtypeOfFile(a.type);
     t->named = a.type->named;
-    t->locked = t->named != UNDEF;
-    return newType(t);
+    t->nfile = a.type->nfile;
+    return storedTypeId(t);
     H5_END(-1)
 }
 hid_t H5Aget_create_plist(hid_t id) {
@@ -2802,17 +2919,15 @@ htri_t H5Lexists(hid_t loc, const char* name, hid_t) {
             continue;
         }
         Link l;
-        if (cur->kind() != N_GROUP || !findLink(*cur, c, l)) {
-            return 0;
+        const bool last = p.find_first_not_of('/', i) == std::string::npos;
+        const bool there = cur->kind() == N_GROUP && findLink(*cur, c, l);
+        if (last) {
+            return there;
         }
-        if (p.find_first_not_of('/', i) == std::string::npos) {
-            return 1;
+        if (!there) {               // only the last link may be missing
+            fail("'%s' does not exist", p.substr(0, j).c_str());
         }
-        try {
-            cur = walk(cur->f, cur, c);
-        } catch (Error&) {
-            return 0;
-        }
+        cur = walk(cur->f, cur, c);
     }
     return 1;
     H5_END(-1)
@@ -3088,6 +3203,7 @@ htri_t H5Oexists_by_name(hid_t loc, const char* name, hid_t) {
     H5_TRY
     File* f;
     Ent* e;
+    fileOf(loc);
     try {
         nodeAt(loc, name, f, e);
         return 1;
@@ -3115,8 +3231,8 @@ herr_t H5Oget_info_by_name(hid_t loc, const char* name, H5O_info_t* oi, hid_t) {
     H5_TRY
     File* f;
     Ent* e;
-    objinfo(f = nullptr, *nodeAt(loc, name, f, e), oi);
-    oi->fileno = fileno(f);
+    NodeP n = nodeAt(loc, name, f, e);
+    objinfo(f, *n, oi);
     return 0;
     H5_END(-1)
 }
@@ -3428,8 +3544,11 @@ herr_t H5Odecr_refcount(hid_t id) {
 herr_t H5Oflush(hid_t id) {
     return H5Fflush(id, H5F_SCOPE_LOCAL);
 }
-herr_t H5Orefresh(hid_t) {
+herr_t H5Orefresh(hid_t id) {
+    H5_TRY
+    fileOf(id);
     return 0;
+    H5_END(-1)
 }
 
 /* ================================================================ H5I */
@@ -3447,6 +3566,7 @@ H5I_type_t H5Iget_type(hid_t id) {
 ssize_t H5Iget_name(hid_t id, char* name, size_t size) {
     H5_TRY
     Ent* e = ent(id);
+    fileOf(id);
     std::string p = e->path;
     if (p.empty() && e->node && e->file) {
         p = pathOf(e->file.get(), e->node->addr);
@@ -3492,8 +3612,11 @@ int H5Iget_ref(hid_t id) {
 htri_t H5Iis_valid(hid_t id) {
     if (H5Iget_type(id) == H5I_GENPROP_CLS || H5Iget_type(id) == H5I_GENPROP_LST) {
         if ((id & 0xffffffffffLL) <= 0xffff) {
-            return 1;
+            return 0;
         }
+    }
+    if (H5Iget_type(id) == H5I_DATATYPE && (id & 0xffffffffffLL) < 0x10000) {
+        return 0;                   // the predefined ones belong to the library
     }
     return valid(id) ? 1 : 0;
 }
@@ -3540,23 +3663,30 @@ hid_t H5Pget_class(hid_t id) {
     return NH5_PC(pclassOf(id));
     H5_END(-1)
 }
-char* H5Pget_class_name(hid_t cls) {
-    H5_TRY
-    int k = (int)(cls & 0xffff);
+static int classOf(hid_t cls) {
+    const int k = (int)(cls & 0xffff);
     if ((cls >> 40) != 9 || k < 1 || k > 18) {
         fail("not a property list class");
     }
+    return k;
+}
+char* H5Pget_class_name(hid_t cls) {
+    H5_TRY
+    const int k = classOf(cls);
     char* s = (char*)malloc(strlen(PCNAME[k]) + 1);
     strcpy(s, PCNAME[k]);
     return s;
     H5_END(nullptr)
 }
-hid_t H5Pget_class_parent(hid_t) {
+hid_t H5Pget_class_parent(hid_t id) {
+    H5_TRY
+    classOf(id);
     return H5P_ROOT;
+    H5_END(-1)
 }
 htri_t H5Pequal(hid_t a, hid_t b) {
     H5_TRY
-    return pclassOf(a) == pclassOf(b);
+    return pclassOf(a) == pclassOf(b) && sameList(plOf(a), plOf(b));
     H5_END(-1)
 }
 htri_t H5Pisa_class(hid_t pl, hid_t cls) {
@@ -3564,8 +3694,11 @@ htri_t H5Pisa_class(hid_t pl, hid_t cls) {
     return pclassOf(pl) == (int)(cls & 0xffff);
     H5_END(-1)
 }
-herr_t H5Pclose_class(hid_t) {
+herr_t H5Pclose_class(hid_t id) {
+    H5_TRY
+    classOf(id);
     return 0;
+    H5_END(-1)
 }
 herr_t H5Pset_userblock(hid_t id, hsize_t size) {
     H5_TRY
@@ -3666,7 +3799,7 @@ herr_t H5Pset_shared_mesg_nindexes(hid_t id, unsigned n) {
     return 0;
     H5_END(-1)
 }
-herr_t H5Pset_file_space_strategy(hid_t id, int, hbool_t, hsize_t) {
+herr_t H5Pset_file_space_strategy(hid_t id, H5F_fspace_strategy_t, hbool_t, hsize_t) {
     H5_TRY
     plMut(id);
     return 0;
@@ -3932,30 +4065,49 @@ herr_t H5Pset_elink_prefix(hid_t id, const char*) {
     return 0;
     H5_END(-1)
 }
+static int orderFlags(unsigned f) {
+    if (f > 3 || f == H5P_CRT_ORDER_INDEXED) {
+        fail("creation order can be tracked, or tracked and indexed");
+    }
+    return (int)f;
+}
+
 herr_t H5Pset_link_creation_order(hid_t id, unsigned f) {
     H5_TRY
     PList& p = plMut(id);
-    p.track_corder = f & H5P_CRT_ORDER_TRACKED;
-    p.index_corder = f & H5P_CRT_ORDER_INDEXED;
+    p.linkorder = orderFlags(f);
     return 0;
     H5_END(-1)
 }
 herr_t H5Pget_link_creation_order(hid_t id, unsigned* f) {
     H5_TRY
-    const PList& p = plOf(id);
-    *f = (p.track_corder ? H5P_CRT_ORDER_TRACKED : 0) | (p.index_corder ? H5P_CRT_ORDER_INDEXED : 0);
+    *f = (unsigned)plOf(id).linkorder;
     return 0;
     H5_END(-1)
 }
 herr_t H5Pset_attr_creation_order(hid_t id, unsigned f) {
-    return H5Pset_link_creation_order(id, f);
+    H5_TRY
+    PList& p = plMut(id);
+    p.dc.attrorder = orderFlags(f);
+    return 0;
+    H5_END(-1)
 }
 herr_t H5Pget_attr_creation_order(hid_t id, unsigned* f) {
-    return H5Pget_link_creation_order(id, f);
+    H5_TRY
+    *f = (unsigned)plOf(id).dc.attrorder;
+    return 0;
+    H5_END(-1)
 }
+static void checkPhases(unsigned mc, unsigned md) {
+    if (mc < md || mc > 65535) {
+        fail("the largest compact number must be at least the smallest dense one, and fit 16 bits");
+    }
+}
+
 herr_t H5Pset_link_phase_change(hid_t id, unsigned mc, unsigned md) {
     H5_TRY
     PList& p = plMut(id);
+    checkPhases(mc, md);
     p.maxcompact = mc;
     p.mindense = md;
     return 0;
@@ -3974,10 +4126,25 @@ herr_t H5Pget_link_phase_change(hid_t id, unsigned* mc, unsigned* md) {
     H5_END(-1)
 }
 herr_t H5Pset_attr_phase_change(hid_t id, unsigned mc, unsigned md) {
-    return H5Pset_link_phase_change(id, mc, md);
+    H5_TRY
+    PList& p = plMut(id);
+    checkPhases(mc, md);
+    p.amaxcompact = mc;
+    p.amindense = md;
+    return 0;
+    H5_END(-1)
 }
 herr_t H5Pget_attr_phase_change(hid_t id, unsigned* mc, unsigned* md) {
-    return H5Pget_link_phase_change(id, mc, md);
+    H5_TRY
+    const PList& p = plOf(id);
+    if (mc) {
+        *mc = p.amaxcompact;
+    }
+    if (md) {
+        *md = p.amindense;
+    }
+    return 0;
+    H5_END(-1)
 }
 herr_t H5Pset_est_link_info(hid_t id, unsigned, unsigned) {
     H5_TRY
@@ -4288,8 +4455,8 @@ static void filterOut(const Filter& f, unsigned* flags, size_t* n, unsigned cd[]
     if (name && nl) {
         putName(filterName(f), name, nl);
     }
-    if (cfg) {
-        *cfg = filterAvail(f.id) ? 3 : 0;
+    if (cfg && filterAvail(f.id)) {
+        *cfg = H5Z_FILTER_CONFIG_ENCODE_ENABLED | H5Z_FILTER_CONFIG_DECODE_ENABLED;
     }
 }
 H5Z_filter_t H5Pget_filter2(hid_t id, unsigned i, unsigned* flags, size_t* n, unsigned cd[], size_t nl, char name[], unsigned* cfg) {
@@ -4355,8 +4522,10 @@ herr_t H5Pset_fill_value(hid_t id, hid_t tid, const void* v) {
     if (!v) {
         p.dc.fill.clear();
         p.dc.filltype.reset();
+        p.dc.nofill = true;
         return 0;
     }
+    p.dc.nofill = false;
     TypeP t = typeOf(tid);
     p.dc.fill.assign((const u8*)v, (const u8*)v + t->size);
     p.dc.filltype = clone(t);
@@ -4378,7 +4547,8 @@ herr_t H5Pget_fill_value(hid_t id, hid_t tid, void* v) {
 }
 herr_t H5Pfill_value_defined(hid_t id, H5D_fill_value_t* st) {
     H5_TRY
-    *st = plOf(id).dc.fill.empty() ? H5D_FILL_VALUE_DEFAULT : H5D_FILL_VALUE_USER_DEFINED;
+    const DCreate& d = plOf(id).dc;
+    *st = d.nofill ? H5D_FILL_VALUE_UNDEFINED : (d.fill.empty() ? H5D_FILL_VALUE_DEFAULT : H5D_FILL_VALUE_USER_DEFINED);
     return 0;
     H5_END(-1)
 }
@@ -4610,21 +4780,38 @@ herr_t H5Ewalk2(hid_t, H5E_direction_t, H5E_walk2_t func, void* data) {
     }
     return 0;
 }
-ssize_t H5Eget_msg(hid_t, H5E_type_t* type, char* msg, size_t size) {
+/* there is one error stack, which H5E_DEFAULT also names */
+static void checkStack(hid_t id) {
+    if (id != H5E_DEFAULT && id != H5Eget_current_stack()) {
+        fail("not an error stack");
+    }
+}
+ssize_t H5Eget_msg(hid_t id, H5E_type_t* type, char* msg, size_t size) {
+    H5_TRY
+    if (id != 1) {              /* the number that H5Ewalk2 reports */
+        checkStack(id);
+    }
     if (type) {
         *type = H5E_MAJOR;
     }
     std::string s = g_estack.empty() ? "" : g_estack.back().desc;
     return putName(s, msg, size);
+    H5_END(-1)
 }
 hid_t H5Eget_current_stack(void) {
     return (hid_t)((13LL << 40) | 1);
 }
-herr_t H5Eclose_stack(hid_t) {
+herr_t H5Eclose_stack(hid_t id) {
+    H5_TRY
+    checkStack(id);
     return 0;
+    H5_END(-1)
 }
-ssize_t H5Eget_num(hid_t) {
+ssize_t H5Eget_num(hid_t id) {
+    H5_TRY
+    checkStack(id);
     return (ssize_t)g_estack.size();
+    H5_END(-1)
 }
 const char* neoh5_H5Elast(void) {
     return g_err.c_str();
@@ -4690,6 +4877,7 @@ herr_t H5DSset_scale(hid_t ds, const char* name) {
 }
 htri_t H5DSis_scale(hid_t ds) {
     H5_TRY
+    ent(ds, NH5_DATASET);
     return getStrAttr(ds, "CLASS") == "DIMENSION_SCALE";
     H5_END(-1)
 }
@@ -4712,30 +4900,37 @@ static std::vector<std::vector<u64> > dimList(hid_t did, int rank) {
     H5Aclose(a);
     return v;
 }
-static void putDimList(hid_t did, const std::vector<std::vector<u64> >& v) {
-    if (H5Aexists(did, "DIMENSION_LIST") > 0) {
-        H5Adelete(did, "DIMENSION_LIST");
+/* write an attribute with a value for each dimension, in place if there is one already */
+static herr_t putPerDim(hid_t did, const char* name, hid_t t, int rank, const void* v) {
+    hid_t a;
+    if (H5Aexists(did, name) > 0) {
+        a = H5Aopen(did, name, H5P_DEFAULT);
+    } else {
+        hsize_t n = rank;
+        hid_t s = H5Screate_simple(1, &n, nullptr);
+        a = H5Acreate2(did, name, t, s, H5P_DEFAULT, H5P_DEFAULT);
+        H5Sclose(s);
     }
+    const herr_t r = a < 0 ? -1 : H5Awrite(a, t, v);
+    if (a >= 0) {
+        H5Aclose(a);
+    }
+    H5Tclose(t);
+    return r;
+}
+
+static herr_t putDimList(hid_t did, const std::vector<std::vector<u64> >& v) {
     bool any = false;
-    for (size_t i = 0; i < v.size(); i++) {
-        any |= !v[i].empty();
-    }
-    if (!any) {
-        return;
-    }
-    hsize_t n = v.size();
-    hid_t s = H5Screate_simple(1, &n, nullptr);
-    hid_t mt = H5Tvlen_create(H5T_STD_REF_OBJ);
-    hid_t a = H5Acreate2(did, "DIMENSION_LIST", mt, s, H5P_DEFAULT, H5P_DEFAULT);
     std::vector<hvl_t> b(v.size());
     for (size_t i = 0; i < v.size(); i++) {
+        any |= !v[i].empty();
         b[i].len = v[i].size();
         b[i].p = (void*)v[i].data();
     }
-    H5Awrite(a, mt, b.data());
-    H5Aclose(a);
-    H5Tclose(mt);
-    H5Sclose(s);
+    if (!any) {
+        return H5Aexists(did, "DIMENSION_LIST") > 0 ? H5Adelete(did, "DIMENSION_LIST") : 0;
+    }
+    return putPerDim(did, "DIMENSION_LIST", H5Tvlen_create(H5T_STD_REF_OBJ), (int)v.size(), b.data());
 }
 struct RefEnt {
     hobj_ref_t ds;
@@ -4762,21 +4957,11 @@ static std::vector<RefEnt> refList(hid_t dsid) {
     H5Aclose(a);
     return v;
 }
-static void putRefList(hid_t dsid, const std::vector<RefEnt>& v) {
-    if (H5Aexists(dsid, "REFERENCE_LIST") > 0) {
-        H5Adelete(dsid, "REFERENCE_LIST");
+static herr_t putRefList(hid_t dsid, const std::vector<RefEnt>& v) {
+    if (H5Aexists(dsid, "REFERENCE_LIST") > 0 && H5Adelete(dsid, "REFERENCE_LIST") < 0) {
+        return -1;
     }
-    if (v.empty()) {
-        return;
-    }
-    hsize_t n = v.size();
-    hid_t s = H5Screate_simple(1, &n, nullptr);
-    hid_t t = refListType();
-    hid_t a = H5Acreate2(dsid, "REFERENCE_LIST", t, s, H5P_DEFAULT, H5P_DEFAULT);
-    H5Awrite(a, t, v.data());
-    H5Aclose(a);
-    H5Tclose(t);
-    H5Sclose(s);
+    return v.empty() ? 0 : putPerDim(dsid, "REFERENCE_LIST", refListType(), (int)v.size(), v.data());
 }
 static u64 addrOfId(hid_t id) {
     File* f;
@@ -4801,7 +4986,9 @@ herr_t H5DSattach_scale(hid_t did, hid_t dsid, unsigned idx) {
     if (std::find(dl[idx].begin(), dl[idx].end(), sa) == dl[idx].end()) {
         dl[idx].push_back(sa);
     }
-    putDimList(did, dl);
+    if (putDimList(did, dl) < 0) {
+        return -1;
+    }
     std::vector<RefEnt> rl = refList(dsid);
     RefEnt re = {addrOfId(did), (int)idx};
     bool have = false;
@@ -4811,11 +4998,10 @@ herr_t H5DSattach_scale(hid_t did, hid_t dsid, unsigned idx) {
     if (!have) {
         rl.push_back(re);
     }
-    putRefList(dsid, rl);
-    if (!H5DSis_scale(dsid)) {
-        setStrAttr(dsid, "CLASS", "DIMENSION_SCALE");
+    if (putRefList(dsid, rl) < 0) {
+        return -1;
     }
-    return 0;
+    return H5DSis_scale(dsid) ? 0 : setStrAttr(dsid, "CLASS", "DIMENSION_SCALE");
     H5_END(-1)
 }
 herr_t H5DSdetach_scale(hid_t did, hid_t dsid, unsigned idx) {
@@ -4827,14 +5013,15 @@ herr_t H5DSdetach_scale(hid_t did, hid_t dsid, unsigned idx) {
         fail("dimension index out of range");
     }
     dl[idx].erase(std::remove(dl[idx].begin(), dl[idx].end(), sa), dl[idx].end());
-    putDimList(did, dl);
+    if (putDimList(did, dl) < 0) {
+        return -1;
+    }
     std::vector<RefEnt> rl = refList(dsid), keep;
     for (size_t i = 0; i < rl.size(); i++)
         if (!(rl[i].ds == da && rl[i].dim == (int)idx)) {
             keep.push_back(rl[i]);
         }
-    putRefList(dsid, keep);
-    return 0;
+    return putRefList(dsid, keep);
     H5_END(-1)
 }
 htri_t H5DSis_attached(hid_t did, hid_t dsid, unsigned idx) {
@@ -4869,26 +5056,16 @@ herr_t H5DSset_label(hid_t did, unsigned idx, const char* label) {
         hid_t a = H5Aopen(did, "DIMENSION_LABELS", H5P_DEFAULT);
         H5Aread(a, t, lab.data());
         H5Aclose(a);
-        H5Adelete(did, "DIMENSION_LABELS");
     }
-    std::vector<std::string> keep(r);
-    for (int i = 0; i < r; i++) {
-        keep[i] = lab[i] ? lab[i] : "";
-        free(lab[i]);
-    }
-    keep[idx] = label;
     std::vector<const char*> ptr(r);
     for (int i = 0; i < r; i++) {
-        ptr[i] = keep[i].c_str();
+        ptr[i] = i == (int)idx ? label : (lab[i] ? lab[i] : "");
     }
-    hsize_t n = r;
-    hid_t s = H5Screate_simple(1, &n, nullptr);
-    hid_t a = H5Acreate2(did, "DIMENSION_LABELS", t, s, H5P_DEFAULT, H5P_DEFAULT);
-    H5Awrite(a, t, ptr.data());
-    H5Aclose(a);
-    H5Sclose(s);
-    H5Tclose(t);
-    return 0;
+    const herr_t ret = putPerDim(did, "DIMENSION_LABELS", t, r, ptr.data());
+    for (char* p : lab) {
+        free(p);
+    }
+    return ret;
     H5_END(-1)
 }
 ssize_t H5DSget_label(hid_t did, unsigned idx, char* label, size_t size) {
@@ -4926,6 +5103,7 @@ ssize_t H5DSget_label(hid_t did, unsigned idx, char* label, size_t size) {
 }
 ssize_t H5DSget_scale_name(hid_t did, char* name, size_t size) {
     H5_TRY
+    fileOf(did);
     return putName(getStrAttr(did, "NAME"), name, size);
     H5_END(-1)
 }

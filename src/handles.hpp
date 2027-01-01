@@ -20,7 +20,7 @@ struct PList {
     int libver_lo = 0, libver_hi = 2;
     bool mkparents = false;           // link creation
     int cset = 0;
-    bool track_corder = false, index_corder = false;
+    int linkorder = 0;                // creation order of links: 1 tracked, 2 indexed
     bool track_times = true;
     int fclose = 0;
     size_t sizes_o = 8, sizes_l = 8;
@@ -33,7 +33,7 @@ struct PList {
     int driver = 0;                   // 0 sec2, 1 core, 2 stdio
     size_t core_inc = 1 << 20;
     bool core_backing = true;
-    unsigned maxcompact = 8, mindense = 6;
+    unsigned maxcompact = 8, mindense = 6, amaxcompact = 8, amindense = 6;
     int vview = 1;                    // virtual datasets: dataset access
     u64 vgap = 0;
     std::string vprefix;

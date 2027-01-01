@@ -110,6 +110,9 @@ typedef enum { H5F_CLOSE_DEFAULT = 0, H5F_CLOSE_WEAK = 1, H5F_CLOSE_SEMI = 2, H5
 typedef enum { H5F_LIBVER_ERROR = -1, H5F_LIBVER_EARLIEST = 0, H5F_LIBVER_V18 = 1, H5F_LIBVER_V110 = 2,
                H5F_LIBVER_V112 = 3, H5F_LIBVER_NBOUNDS
              } H5F_libver_t;
+typedef enum { H5F_FSPACE_STRATEGY_FSM_AGGR = 0, H5F_FSPACE_STRATEGY_PAGE = 1, H5F_FSPACE_STRATEGY_AGGR = 2,
+               H5F_FSPACE_STRATEGY_NONE = 3, H5F_FSPACE_STRATEGY_NTYPES
+             } H5F_fspace_strategy_t;
 #define H5F_LIBVER_LATEST H5F_LIBVER_V110
 
 /* ------------------------------------------------------------- H5S */
@@ -1143,7 +1146,7 @@ NH5API herr_t H5Pset_istore_k(hid_t plist_id, unsigned ik);
 NH5API herr_t H5Pget_istore_k(hid_t plist_id, unsigned* ik);
 NH5API herr_t H5Pget_version(hid_t plist_id, unsigned* boot, unsigned* freelist, unsigned* stab, unsigned* shhdr);
 NH5API herr_t H5Pset_shared_mesg_nindexes(hid_t plist_id, unsigned nindexes);
-NH5API herr_t H5Pset_file_space_strategy(hid_t plist_id, int strategy, hbool_t persist, hsize_t threshold);
+NH5API herr_t H5Pset_file_space_strategy(hid_t plist_id, H5F_fspace_strategy_t strategy, hbool_t persist, hsize_t threshold);
 NH5API herr_t H5Pset_fapl_sec2(hid_t fapl_id);
 NH5API herr_t H5Pset_fapl_stdio(hid_t fapl_id);
 NH5API herr_t H5Pset_fapl_core(hid_t fapl_id, size_t increment, hbool_t backing_store);
