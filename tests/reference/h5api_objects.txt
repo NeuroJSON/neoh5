@@ -1,0 +1,432 @@
+---- files
+H5Fget_name(f, name, sizeof(name)): 8
+file 'files.h5'
+i == H5F_ACC_RDWR: 1
+n > 512: 1
+H5Fget_freespace(f) >= 0: 1
+no1 == no2: 1
+H5Fget_obj_count(f, H5F_OBJ_FILE): 2
+H5Fget_obj_count(f, H5F_OBJ_GROUP): 1
+H5Fget_obj_count(f, H5F_OBJ_DATASET): 1
+H5Fget_obj_count(f, H5F_OBJ_ATTR | H5F_OBJ_DATATYPE): 0
+H5Fget_obj_ids(f, H5F_OBJ_DATASET, 10, ids): 1
+ids[0] == p: 1
+H5Iget_type(q): 1
+n: 512
+group k 16 4
+H5Fis_hdf5("files.h5"): 1
+H5Fis_accessible("files.h5", D): 1
+H5Fis_hdf5("nothing.h5"): refused
+H5Fis_hdf5("plain.txt"): 0
+H5Fopen("plain.txt", H5F_ACC_RDONLY, D): refused
+H5Fopen("nothing.h5", H5F_ACC_RDONLY, D): refused
+H5Fcreate("files.h5", H5F_ACC_EXCL, D, D): refused
+H5Fcreate("no/such/folder.h5", H5F_ACC_TRUNC, D, D): refused
+i == H5F_ACC_RDONLY: 1
+H5Fcreate("files.h5", H5F_ACC_TRUNC, D, D): refused
+H5Gcreate2(f, "g", D, D, D): refused
+H5Gcreate_anon(f, D, D): refused
+H5Ldelete(f, "x", D): refused
+H5Lcreate_soft("x", f, "y", D, D): refused
+H5Oset_comment_by_name(f, "x", "no", D): refused
+H5Acreate2(p, "a", H5T_NATIVE_INT, q, D, D): refused
+H5Dcreate2(f, "z", H5T_NATIVE_INT, q, D, D, D): refused
+H5Dwrite(p, H5T_NATIVE_INT, H5S_ALL, H5S_ALL, D, &i): refused
+H5Oincr_refcount(p): refused
+H5Adelete(p, "a"): refused
+H5Fget_name(BAD, name, sizeof(name)): refused
+H5Fclose(f): accepted
+H5Fclose(f): refused
+---- groups and links
+flags: 3
+flags: 1
+name '/g' 2
+H5Gcreate2(f, "g", D, D, D): refused
+H5Gcreate2(f, "no/such/parent", D, D, D): refused
+H5Gcreate2(f, "", D, D, D): refused
+H5Gopen2(f, "nothing", D): refused
+H5Gopen2(f, "g/zebra", D): refused
+H5Dopen2(f, "g", D): refused
+H5Topen2(f, "g", D): refused
+H5Lcreate_hard(f, "nothing", f, "x", D, D): refused
+H5Lcreate_soft("x", f, "g", D, D): refused
+links by 0 0: ant(1,1:2) far(64,1:3) horse(0,1:4) kind(0,1:5) middle(0,1:1) zebra(0,1:0)
+   second:H5Lget_name_by_idx(f, "g", by, way, 1, buf, sizeof(buf), D): 3
+   far 64
+oi.type: 1
+all below by 0 0: ant(1,1:2) far(64,1:3) horse(0,1:4) kind(0,1:5) middle(0,1:1) middle/inner(0,0:0) zebra(0,1:0)
+by name: ant(1,1:2) far(64,1:3) horse(0,1:4) kind(0,1:5) middle(0,1:1) middle/inner(0,0:0) zebra(0,1:0)
+objects: .(0,1,0) horse(1,2,0) kind(2,0,0) middle(0,1,1) middle/inner(1,1,0)
+by name: .(0,1,0) horse(1,2,0) kind(2,0,0) middle(0,1,1) middle/inner(1,1,0)
+links by 1 0: zebra(0,1:0) middle(0,1:1) ant(1,1:2) far(64,1:3) horse(0,1:4) kind(0,1:5)
+   second:H5Lget_name_by_idx(f, "g", by, way, 1, buf, sizeof(buf), D): 6
+   middle 0
+oi.type: 2
+all below by 1 0:
+links by 0 1: zebra(0,1:0) middle(0,1:1) kind(0,1:5) horse(0,1:4) far(64,1:3) ant(1,1:2)
+   second:H5Lget_name_by_idx(f, "g", by, way, 1, buf, sizeof(buf), D): 6
+   middle 0
+oi.type: 1
+all below by 0 1: zebra(0,1:0) middle(0,1:1) middle/inner(0,0:0) kind(0,1:5) horse(0,1:4) far(64,1:3) ant(1,1:2)
+by name: zebra(0,1:0) middle(0,1:1) middle/inner(0,0:0) kind(0,1:5) horse(0,1:4) far(64,1:3) ant(1,1:2)
+objects: .(0,1,0) zebra(1,2,0) middle(0,1,1) middle/inner(1,1,0) kind(2,0,0)
+by name: .(0,1,0) zebra(1,2,0) middle(0,1,1) middle/inner(1,1,0) kind(2,0,0)
+links by 1 1: kind(0,1:5) horse(0,1:4) far(64,1:3) ant(1,1:2) middle(0,1:1) zebra(0,1:0)
+   second:H5Lget_name_by_idx(f, "g", by, way, 1, buf, sizeof(buf), D): 5
+   horse 0
+oi.type: 2
+all below by 1 1:
+ horse(0,1:4)H5Literate_by_name(f, "g", H5_INDEX_NAME, H5_ITER_INC, &at, on_link, (void*)"horse", D): 3
+at: 3
+ ant(1,1:2) far(64,1:3) horse(0,1:4) kind(0,1:5) middle(0,1:1) middle/inner(0,0:0)H5Lvisit(g, H5_INDEX_NAME, H5_ITER_INC, on_link, (void*)"middle/inner"): 3
+ .(0,1,0) horse(1,2,0) kind(2,0,0) middle(0,1,1) middle/inner(1,1,0)H5Ovisit(g, H5_INDEX_NAME, H5_ITER_INC, on_object, (void*)"middle/inner"): 4
+ .(0,1,0)H5Ovisit(g, H5_INDEX_NAME, H5_ITER_INC, on_object, (void*)"."): 4
+H5Literate_by_name(f, "nothing", H5_INDEX_NAME, H5_ITER_INC, NULL, on_link, NULL, D): refused
+H5Lvisit_by_name(f, "nothing", H5_INDEX_NAME, H5_ITER_INC, on_link, NULL, D): refused
+H5Ovisit_by_name(f, "nothing", H5_INDEX_NAME, H5_ITER_INC, on_object, NULL, D): refused
+ .(1,2,0)H5Ovisit(h, H5_INDEX_NAME, H5_ITER_INC, on_object, NULL): 0
+ant -> zebra
+li.u.val_size: 17
+far -> other.h5 : /there (0)
+H5Lunpack_elink_val(buf, 1, &flags, &file, &obj): refused
+the first -> zebra
+H5Lget_val_by_idx(f, "g", H5_INDEX_NAME, H5_ITER_INC, 2, buf, sizeof(buf), D): refused
+H5Lget_val(g, "zebra", buf, sizeof(buf), D): refused
+H5Lget_val(g, "nothing", buf, sizeof(buf), D): refused
+H5Lget_info(g, "nothing", &li, D): refused
+H5Lget_info_by_idx(f, "g", H5_INDEX_NAME, H5_ITER_INC, 99, &li, D): refused
+H5Lget_name_by_idx(f, "g", H5_INDEX_NAME, H5_ITER_INC, 99, buf, sizeof(buf), D): refused
+H5Lget_val_by_idx(f, "g", H5_INDEX_NAME, H5_ITER_INC, 99, buf, sizeof(buf), D): refused
+H5Ldelete_by_idx(f, "g", H5_INDEX_NAME, H5_ITER_INC, 99, D): refused
+H5Gget_info_by_idx(f, "g", H5_INDEX_NAME, H5_ITER_INC, 99, &gi, D): refused
+H5Oget_info_by_idx(f, "g", H5_INDEX_NAME, H5_ITER_INC, 99, &oi, D): refused
+H5Oopen_by_idx(f, "g", H5_INDEX_NAME, H5_ITER_INC, 99, D): refused
+H5Lexists(f, "/", D): 1
+H5Lexists(f, "g/ant", D): 1
+H5Lexists(f, "g/./middle/", D): 1
+H5Lis_registered(H5L_TYPE_EXTERNAL): 1
+H5Lis_registered(H5L_TYPE_MAX): 0
+n: 6
+ ant:3 far:4 horse:1 kind:2 middle:0 zebra:1
+H5Gget_objname_by_idx(g, 99, buf, sizeof(buf)): refused
+H5Gget_objtype_by_idx(g, 99): refused
+ant 3 6
+followed 1 2
+st.type: 2
+H5Gget_objinfo(f, "nothing", 1, &st): refused
+ far horse kindH5Giterate(f, "g", &idx, on_group1, (void*)"kind"): 6
+idx: 4
+ ant far horse kind middle zebraH5Giterate(f, "g", NULL, on_group1, NULL): 0
+H5Giterate(f, "nothing", NULL, on_group1, NULL): refused
+l4 -> g/zebra
+H5Gget_comment(f, "g", sizeof(buf), buf): 4
+comment said
+H5Oget_comment(g, buf, sizeof(buf)): 0
+H5Lmove(f, "nothing", f, "x", D, D): refused
+H5Lmove(f, "moved", f, "g", D, D): refused
+H5Lexists(f, "moved", D): 1
+li.cset: 1
+H5Ldelete(f, "moved", D): refused
+left: zebra(0,1:0) middle(0,1:1) ant(1,1:2) far(64,1:3) horse(0,1:4) kind(0,1:5) l2(1,1:7) l4(1,1:9) copied(0,1:12)
+gi.nlinks: 9
+gi.max_corder: 14
+untracked:H5Literate(f, H5_INDEX_CRT_ORDER, H5_ITER_INC, NULL, on_link, NULL): refused
+H5Fmount(f, "g", BAD, D): refused
+H5Funmount(f, "g"): refused
+---- attributes
+attributes by 0 0: aa(1:2,0,4) mm(1:1,0,4) zz(1:0,0,4)H5Aget_name(a, sizeof(buf), buf): 2
+  first is aaH5Aget_name_by_idx(g, ".", by, way, 1, buf, sizeof(buf), D): 2
+  second is mm 4
+attributes by 1 0: zz(1:0,0,4) mm(1:1,0,4) aa(1:2,0,4)H5Aget_name(a, sizeof(buf), buf): 2
+  first is zzH5Aget_name_by_idx(g, ".", by, way, 1, buf, sizeof(buf), D): 2
+  second is mm 4
+attributes by 0 1: zz(1:0,0,4) mm(1:1,0,4) aa(1:2,0,4)H5Aget_name(a, sizeof(buf), buf): 2
+  first is zzH5Aget_name_by_idx(g, ".", by, way, 1, buf, sizeof(buf), D): 2
+  second is mm 4
+attributes by 1 1: aa(1:2,0,4) mm(1:1,0,4) zz(1:0,0,4)H5Aget_name(a, sizeof(buf), buf): 2
+  first is aaH5Aget_name_by_idx(g, ".", by, way, 1, buf, sizeof(buf), D): 2
+  second is mm 4
+attributes by 0 0: aa(1:2,0,4) large(1:3,0,70000) mm(1:1,0,4) zz(1:0,0,4)H5Aget_name(a, sizeof(buf), buf): 2
+  first is aaH5Aget_name_by_idx(g, ".", by, way, 1, buf, sizeof(buf), D): 5
+  second is large 70000
+attributes by 1 0: zz(1:0,0,4) mm(1:1,0,4) aa(1:2,0,4) large(1:3,0,70000)H5Aget_name(a, sizeof(buf), buf): 2
+  first is zzH5Aget_name_by_idx(g, ".", by, way, 1, buf, sizeof(buf), D): 2
+  second is mm 4
+attributes by 0 1: zz(1:0,0,4) mm(1:1,0,4) large(1:3,0,70000) aa(1:2,0,4)H5Aget_name(a, sizeof(buf), buf): 2
+  first is zzH5Aget_name_by_idx(g, ".", by, way, 1, buf, sizeof(buf), D): 2
+  second is mm 4
+attributes by 1 1: large(1:3,0,70000) aa(1:2,0,4) mm(1:1,0,4) zz(1:0,0,4)H5Aget_name(a, sizeof(buf), buf): 5
+  first is largeH5Aget_name_by_idx(g, ".", by, way, 1, buf, sizeof(buf), D): 2
+  second is aa 4
+attributes by 0 0: aa(1:2,0,4) mm(1:1,0,4) zz(1:0,0,4)H5Aget_name(a, sizeof(buf), buf): 2
+  first is aaH5Aget_name_by_idx(g, ".", by, way, 1, buf, sizeof(buf), D): 2
+  second is mm 4
+attributes by 0 1: zz(1:0,0,4) mm(1:1,0,4) aa(1:2,0,4)H5Aget_name(a, sizeof(buf), buf): 2
+  first is zzH5Aget_name_by_idx(g, ".", by, way, 1, buf, sizeof(buf), D): 2
+  second is mm 4
+ mm(1:1,0,4)H5Aiterate_by_name(f, "oa", H5_INDEX_NAME, H5_ITER_INC, &at, on_attr, (void*)"mm", D): 5
+at: 2
+ mm aaH5Aiterate1(g, &i1, on_attr1, NULL): 0
+i1: 3
+H5Aget_num_attrs(g): 3
+H5Aiterate_by_name(f, "nothing", H5_INDEX_NAME, H5_ITER_INC, NULL, on_attr, NULL, D): refused
+H5Aopen_by_idx(g, ".", H5_INDEX_NAME, H5_ITER_INC, 9, D, D): refused
+H5Aget_name_by_idx(g, ".", H5_INDEX_NAME, H5_ITER_INC, 9, buf, 9, D): refused
+H5Aget_info_by_idx(g, ".", H5_INDEX_NAME, H5_ITER_INC, 9, &ai, D): refused
+H5Adelete_by_idx(g, ".", H5_INDEX_NAME, H5_ITER_INC, 9, D): refused
+H5Aget_info_by_name(g, ".", "nobody", &ai, D): refused
+H5Aopen_name(g, "nobody"): refused
+H5Adelete(g, "nobody"): refused
+H5Arename(g, "nobody", "x"): refused
+H5Arename(g, "aa", "mm"): refused
+H5Acreate2(g, "aa", H5T_NATIVE_INT, s, D, D): refused
+pair 5 6
+H5Aread(a, H5T_C_S1, dv): refused
+H5Aget_storage_size(a): 4
+ai.data_size: 4
+H5Sget_simple_extent_npoints(t): 2
+H5Tequal(t, H5T_STD_I16BE): 1
+H5Iget_type(p): 10
+name '/oa' 3
+H5Aexists(g, "text"): 0
+H5Aexists_by_name(f, "oa", "twice", D): 1
+ai.corder: 3
+left: mm(1:1,0,4) aa(1:2,0,4) pair(1:3,0,4)
+strings 'one' 1
+H5Tcommitted(s): 1
+H5Sget_simple_extent_type(s): 2
+---- datasets
+H5Dcreate2(f, "extendible", H5T_NATIVE_INT, s, D, D, D): refused
+H5Dcreate2(f, "no chunk size", H5T_NATIVE_INT, s, D, p, D): refused
+H5Dcreate2(f, "chunks", H5T_NATIVE_INT, s, D, p, D): refused
+H5Dcreate2(f, "no/parent", H5T_NATIVE_INT, s, D, p, D): refused
+ss: 0
+back[4][5] + back[0][0]: -6
+ss: 1
+ -3 -3 -3 -3 -3 -3
+ -3 -3 -3 -3 -3 -3
+ -3 -3 0 1 -3 -3
+ -3 -3 2 3 -3 -3
+ -3 -3 4 5 -3 -3
+ss != H5D_SPACE_STATUS_NOT_ALLOCATED: 1
+n: 6
+chunk 3 at 2 4 mask 0 size 32 known 1
+chunk mask 0 size 32
+n: 32
+filt: 0
+ 24 25 -3 -3 34 35 -3 -3
+H5Dread_chunk(d, D, wrong, &filt, raw): refused
+H5Dwrite_chunk(d, D, 0, wrong, sizeof(raw), raw): refused
+ 20 21 22 23 1000 1001
+ -3 -3 -3 -3 -3 -3
+pts[1][0]: 3
+H5Dset_extent(d, big): refused
+mask: 1
+H5Iget_type(q): 10
+H5Dget_offset(d) == HADDR_UNDEF: 1
+H5Dread(d, H5T_NATIVE_INT, H5S_ALL, s, D, back): accepted
+back[2][2]: -3
+ss: 2
+H5Dget_storage_size(d): 60
+H5Dget_offset(d) != HADDR_UNDEF: 1
+H5Dget_num_chunks(d, all, &n): refused
+H5Dset_extent(d, big): refused
+ 45 0 22
+ 40 41 42 43 44 500
+H5Dread(d, H5T_C_S1, m, s, D, got): refused
+H5Dwrite(d, H5T_C_S1, m, s, D, got): refused
+H5Dread(d, H5T_NATIVE_INT, m, s, D, got): refused
+H5Dwrite(d, H5T_NATIVE_INT, m, s, D, got): refused
+back[2][2]: -3
+ss: 2
+H5Dget_storage_size(d): 60
+H5Dget_offset(d) != HADDR_UNDEF: 0
+H5Dget_num_chunks(d, all, &n): refused
+H5Dset_extent(d, big): refused
+ 45 0 22
+ 40 41 42 43 44 500
+H5Dread(d, H5T_C_S1, m, s, D, got): refused
+H5Dwrite(d, H5T_C_S1, m, s, D, got): refused
+H5Dread(d, H5T_NATIVE_INT, m, s, D, got): refused
+H5Dwrite(d, H5T_NATIVE_INT, m, s, D, got): refused
+name '/a/b/c' 6
+H5Sget_simple_extent_type(q): 2
+H5Dget_storage_size(d): 0
+stored ffffffff ffffcc9f ffffdfff ffffe01f
+ -1 100 255 -256
+tag four bytes
+ -1 100 255 -256
+H5Tget_class(t): 5
+size: 22
+item 1 'text' 'abcd': 7 8 9
+item 2 '' '': 4
+size: 10
+strings p qq rrr ''
+---- named types, enums
+H5Tcommitted(t): 0
+H5Tcommitted(t): 1
+H5Tcommit2(f, "again", t, D, D, D): refused
+H5Tset_size(t, 4): refused
+H5Iget_type(p): 10
+H5Tcommit2(f, "int", H5T_NATIVE_INT, D, D, D): refused
+ 10 20 30
+H5Tcommitted(u): 1
+H5Tequal(u, t): 1
+name '/letters' 8
+---- objects
+oi.rc: 2
+oi.rc: 3
+H5Iget_type(o): 5
+oi.type: 1
+oi.rc: 4
+oi.addr == oj.addr && oi.fileno == oj.fileno: 1
+oi.rc: 5
+H5Iget_type(o): 5
+name '/g/l2' 5
+H5Oopen(f, "nothing", D): refused
+H5Oexists_by_name(f, "g/ant", D): 1
+H5Oexists_by_name(f, "dangling", D): 0
+H5Oget_comment_by_name(f, "g/zebra", buf, sizeof(buf), D): 7
+'stripes'
+copy 0: .(0,1,0) copied(1,3,0) kind(2,0,0) middle(0,1,1) middle/inner(1,1,0)
+copy 1: .(0,1,0) copied(1,3,0) kind(2,0,0) middle(0,1,1)
+copy 16: .(0,1,0) copied(1,3,0) kind(2,0,0) middle(0,1,0) middle/inner(1,1,0)
+ .(0,1,0) to data(1,1,0) to group(0,1,1) to group/inner(1,1,0)
+H5Ocopy(f, "nothing", e, "x", D, D): refused
+H5Ocopy(f, "g", e, "copy0", D, D): refused
+chunks 1 0
+contiguous 1 0
+compact 1 0
+items 1 0
+array of strings 1 0
+spelled 1 0
+letters 2 0
+oa 0 6
+ta 0 4
+null 1 0
+opaque 1 0
+nine bits 1 0
+ 0 1 2
+name '/copy1' 6
+---- references
+H5Rcreate(&r[2], f, "nothing", H5R_OBJECT, -1): refused
+0 0 /g 2
+name '/contiguous' 11
+region 2 6 1 2 - 2 4
+1 1 /contiguous 5
+name '/contiguous' 11
+region 1 2 0 1 - 4 4
+2 2 /letters 3
+name '/contiguous' 11
+region 2 9 1 0 - 3 4
+H5Rget_region(d, H5R_OBJECT, &r[0]): refused
+H5Rdereference2(f, D, H5R_OBJECT, &r[0]): refused
+H5Rget_obj_type2(f, (H5R_type_t)7, &r[0], &ot): refused
+H5Rget_obj_type1(f, (H5R_type_t)7, &r[0]): refused
+H5Rcreate(&r[0], f, "g", (H5R_type_t)7, -1): refused
+---- dimension scales
+H5DSis_scale(x): 0
+H5DSis_scale(x): 1
+H5DSis_scale(y): 1
+H5DSis_attached(d, x, 1): 1
+H5DSis_attached(d, x, 0): 0
+H5DSget_num_scales(d, 0): 1
+H5DSget_num_scales(d, 1): 2
+H5DSget_scale_name(x, b, sizeof(b)): 7
+'along x'
+ 1:along x 1: 1:H5DSiterate_scales(d, 1, &i, on_scale, &i): 8
+label 'lines'
+label 'columns'
+H5DSget_label(x, 0, NULL, 0): 0
+H5DSget_num_scales(d, 1): 1
+H5DSis_attached(d, y, 1): 0
+H5DSattach_scale(d, x, 5): refused
+H5DSattach_scale(d, d, 0): refused
+H5DSdetach_scale(d, x, 5): refused
+H5DSget_num_scales(d, 5): refused
+H5DSis_attached(d, x, 5): refused
+H5DSset_label(d, 5, "x"): refused
+H5DSget_label(d, 5, b, sizeof(b)): refused
+H5DSiterate_scales(d, 5, NULL, on_scale, NULL): refused
+attributes: DIMENSION_LABELS(1:1,0,32)
+---- more
+H5Dget_storage_size(d): 147
+6000 33 1.375
+H5Dget_chunk_storage_size(d, &off, &size): 0
+H5Dget_chunk_storage_size(d, &far, &size): refused
+H5Dread_chunk(d, D, &off, &mask, v): refused
+H5Sget_simple_extent_npoints(t): 17
+ 0 1 -1 2 3 -1 4 5 -1 6 7 -1 8 9 -1 10 11 0
+H5Sget_select_npoints(t): 5
+ -1 2 3 5 -1
+H5Sget_simple_extent_npoints(t): 18
+H5Lexists(f, "broken/x", D): refused
+H5Lexists(f, "broken", D): 1
+H5Lexists(f, "no/such/thing", D): refused
+/now
+name '/' 1
+H5Iis_valid(H5T_NATIVE_INT): 0
+H5Iis_valid(H5P_DATASET_CREATE): 0
+H5Ldelete(f, "/", D): refused
+H5Gcreate2(f, "/", D, D, D): refused
+H5Lcreate_hard(f, "source", f, "a/b/c/d", D, D): refused
+H5Oget_info(t, &oi): refused
+H5DSis_scale(d): 1
+H5Lcreate_hard(f, "source", ro, "x", D, D): refused
+H5Lcreate_soft("a", ro, "x", D, D): refused
+H5Gcreate2(ro, "x", D, D, D): refused
+H5Adelete(ro, "x"): refused
+H5Oset_comment(g, "x"): refused
+H5Ldelete_by_idx(ro, "/", H5_INDEX_NAME, H5_ITER_INC, 0, D): refused
+H5Lmove(ro, "a", ro, "b", D, D): refused
+---- growth
+one from 0, 0, view 0: 0
+one from 0, 0, view 1: 0
+one from 0, 1, view 0: 1
+one from 0, 1, view 1: 1
+one from 0, 2, view 0: 3
+one from 0, 2, view 1: 2
+one from 0, 3, view 0: 4
+one from 0, 3, view 1: 4
+one from 0, 4, view 0: 6
+one from 0, 4, view 1: 5
+one from 0, 5, view 0: 7
+one from 0, 5, view 1: 7
+one from 1, 0, view 0: 1
+one from 1, 0, view 1: 0
+one from 1, 1, view 0: 2
+one from 1, 1, view 1: 2
+one from 1, 2, view 0: 4
+one from 1, 2, view 1: 3
+one from 1, 3, view 0: 5
+one from 1, 3, view 1: 5
+one from 1, 4, view 0: 7
+one from 1, 4, view 1: 6
+one from 1, 5, view 0: 8
+one from 1, 5, view 1: 8
+numbers from 0, 0, view 0: 0
+numbers from 0, 0, view 1: 0
+numbers from 0, 1, view 0: 0
+numbers from 0, 1, view 1: 0
+numbers from 0, 2, view 0: 3
+numbers from 0, 2, view 1: 2
+numbers from 0, 3, view 0: 3
+numbers from 0, 3, view 1: 2
+numbers from 0, 4, view 0: 6
+numbers from 0, 4, view 1: 5
+numbers from 0, 5, view 0: 6
+numbers from 0, 5, view 1: 5
+numbers from 1, 0, view 0: 0
+numbers from 1, 0, view 1: 0
+numbers from 1, 1, view 0: 0
+numbers from 1, 1, view 1: 0
+numbers from 1, 2, view 0: 4
+numbers from 1, 2, view 1: 3
+numbers from 1, 3, view 0: 4
+numbers from 1, 3, view 1: 3
+numbers from 1, 4, view 0: 7
+numbers from 1, 4, view 1: 6
+numbers from 1, 5, view 0: 7
+numbers from 1, 5, view 1: 6
+H5Fget_obj_count(f, H5F_OBJ_ALL): 1
+---- end

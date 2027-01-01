@@ -25,8 +25,9 @@ def ok(cond, what):
 def h5dump_ok(p):
     if not shutil.which("h5dump"):
         return True
-    r = subprocess.run(["h5dump", "-H", p], capture_output=True)
-    r2 = subprocess.run(["h5dump", p], capture_output=True)
+    env = {k: v for k, v in os.environ.items() if k != "LD_PRELOAD"}      # not a sanitizer's run time
+    r = subprocess.run(["h5dump", "-H", p], capture_output=True, env=env)
+    r2 = subprocess.run(["h5dump", p], capture_output=True, env=env)
     if r.returncode or r2.returncode:
         print(r.stderr.decode()[:2000], r2.stderr.decode()[:2000])
     return r.returncode == 0 and r2.returncode == 0

@@ -150,11 +150,12 @@ def filters():
         d = h5d.create(h.id, name.encode(), ftype, h5s.create_simple(data.shape), pl)
         d.write(h5s.ALL, h5s.ALL, data, mtype=mtype)
 
-    q = path("filter_unknown.h5")
-    with h5py.File(q, "w") as h:
-        lowlevel(h, "x", h5t.STD_I32LE, np.arange(5000, dtype="i4"), lambda pl: pl.set_szip(h5z.SZIP_NN_OPTION_MASK, 16), (500,))
-    with neoh5.File(q) as f:
-        refused("a filter that isn't there is an error", lambda: f["x"][()], "filter 4 (szip) is not available")
+    q = path("filter_unknown.h5")       # h5py's own wheels have no SZIP
+    if h5z.filter_avail(h5z.FILTER_SZIP):
+        with h5py.File(q, "w") as h:
+            lowlevel(h, "x", h5t.STD_I32LE, np.arange(5000, dtype="i4"), lambda pl: pl.set_szip(h5z.SZIP_NN_OPTION_MASK, 16), (500,))
+        with neoh5.File(q) as f:
+            refused("a filter that isn't there is an error", lambda: f["x"][()], "filter 4 (szip) is not available")
 
     def bits(size, prec, off=0, sign=True, be=False):
         t = {(4, True): h5t.STD_I32LE, (4, False): h5t.STD_U32LE, (2, True): h5t.STD_I16LE, (8, True): h5t.STD_I64LE,
