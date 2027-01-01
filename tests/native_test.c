@@ -1,6 +1,6 @@
 /*
- * The native C API (neoh5.h): what every call returns, its errors, and
- * the bundled compression functions. Writes native.h5 and parallel.h5 into the current
+ * The native C API (neoh5.h): what every call returns, and its errors.
+ * Writes native.h5 and parallel.h5 into the current
  * directory, which run_tests.py compares with h5py.
  * Copyright (C) 2026 Qianqian Fang <q.fang at neu.edu>
  * SPDX-License-Identifier: BSD-3-Clause OR GPL-3.0-or-later
@@ -10,7 +10,6 @@
 #include <string.h>
 #include "neoh5.h"
 #include "neoh5_hdf5.h"
-#include "../src/zmat/zmatlib.h"
 
 static int failures = 0, checks = 0;
 #define CHECK(x) do { checks++; if (!(x)) { failures++; printf("FAILED (line %d): %s [%s]\n", __LINE__, #x, nh5_errmsg()); } } while (0)
@@ -483,171 +482,6 @@ static void parallel(void) {
     free(r);
 }
 
-/* one compression and back; the size of the compressed data */
-static size_t around(const unsigned char* in, size_t n, int id, int how) {
-    unsigned char* z = NULL, *out = NULL;
-    size_t nz = 0, nout = 0;
-    int ret = 0;
-
-    CHECK(zmat_run(n, (unsigned char*)in, &nz, &z, id, &ret, how) == 0);
-    CHECK(zmat_run(nz, z, &nout, &out, id, &ret, 0) == 0);
-    CHECK(nout == n && out && !memcmp(in, out, n));
-    zmat_free(&out);
-    zmat_free(&z);
-    CHECK(z == NULL);
-    zmat_free(&z);
-    return nz;
-}
-
-static void compression(void) {
-    const size_t n = 9u << 20;
-    unsigned char* in = (unsigned char*)malloc(n), *z = NULL, *out = NULL;
-    size_t nz, nout, *idx = NULL, nidx = 0;
-    int ret;
-    TZMatFlags how;
-    const char* names[] = {"zlib", "gzip", "base64", ""};
-    char key[] = "GZip", none[] = "zip";
-
-    for (size_t i = 0; i < n; i++) {
-        in[i] = (unsigned char)((i * i) >> 12);
-    }
-    for (int id = zmZlib; id <= zmGzip; id++) {
-        CHECK(around(in, 1, id, 1) > 0 && around(in, 100000, id, -9) <= around(in, 100000, id, -1));
-        CHECK(around(in, n, id, 1) < n);
-        /* in blocks, whatever the number of threads; with an index, and without one */
-        for (int threads = 1; threads <= 3; threads += 2) {
-            for (int level = -9; level <= 1; level += level == -1 ? 2 : 4) {
-                how.iscompress = 0;
-                how.param.clevel = (char)level;
-                how.param.nthread = (char)threads;
-                nz = nout = 0;
-                CHECK(zmat_run_indexed(n, in, &nz, &z, id, &ret, how.iscompress, &idx, &nidx) == 0);
-                CHECK(nidx == 8 && idx && idx[7] == n);
-                how.param.clevel = 0;
-                CHECK(zmat_run_indexed(nz, z, &nout, &out, id, &ret, how.iscompress, &idx, &nidx) == 0);
-                CHECK(nout == n && !memcmp(in, out, n));
-                zmat_free(&out);
-                CHECK(zmat_run(nz, z, &nout, &out, id, &ret, 0) == 0 && nout == n && !memcmp(in, out, n));
-                zmat_free(&out);
-                if (nz > (4u << 20)) {          /* an index that does not fit is not used */
-                    for (int k = 0; k < 4; k++) {
-                        const size_t old = idx[k];
-                        idx[k] = k == 1 ? 5 : k == 2 ? old - 1 : k == 3 ? old + 1 : n;
-                        CHECK(zmat_run_indexed(nz, z, &nout, &out, id, &ret, how.iscompress, &idx, &nidx) == 0);
-                        CHECK(nout == n && !memcmp(in, out, n));
-                        zmat_free(&out);
-                        idx[k] = old;
-                    }
-                }
-                zmat_free(&z);
-                free(idx);
-                idx = NULL;
-            }
-        }
-        CHECK(zmat_encode(n, in, &nz, &z, id, &ret) == 0 && zmat_decode(nz, z, &nout, &out, id, &ret) == 0);
-        CHECK(nout == n && !memcmp(in, out, n));
-        zmat_free(&out);
-        /* damaged and cut short */
-        CHECK(zmat_run(nz / 2, z, &nout, &out, id, &ret, 0) < 0 && out == NULL);
-        memset(z + 2000, 0xff, 5000);
-        CHECK(zmat_run(nz, z, &nout, &out, id, &ret, 0) < 0 && out == NULL);
-        zmat_free(&z);
-        CHECK(zmat_run(40, in, &nout, &out, id, &ret, 0) < 0 && out == NULL);
-        how.iscompress = 0;                     /* one stream, the number of threads left open */
-        how.param.clevel = 1;
-        how.param.nthread = -1;
-        CHECK(zmat_run_indexed(n, in, &nz, &z, id, &ret, how.iscompress, &idx, &nidx) == 0 && idx == NULL && nidx == 0);
-        zmat_free(&z);
-    }
-    CHECK(zmat_run(0, in, &nz, &z, zmZlib, &ret, 1) == -1);
-    CHECK(zmat_run(5, in, &nz, &z, zmUnknown, &ret, 1) < 0 && zmat_run(5, in, &nz, &z, zmUnknown, &ret, 0) < 0);
-    CHECK(!strcmp(zmat_error(0), "No error") && strlen(zmat_error(1)) > 0 && strstr(zmat_error(-1), "unknown"));
-    CHECK(zmat_keylookup(key, names) == 1 && zmat_keylookup(none, names) == -1);
-
-    /* base64, RFC 4648 section 10 */
-    {
-        static const char* const plain = "foobar";
-        static const char* const coded[] = {"", "Zg==", "Zm8=", "Zm9v", "Zm9vYg==", "Zm9vYmE=", "Zm9vYmFy"};
-        static const char* const wrong[] = {"Zg=", "Z", "====", "Zg==Zg", "!?"};
-        for (size_t k = 1; k <= 6; k++) {
-            z = base64_encode((const unsigned char*)plain, k, &nz, 1);
-            CHECK(z && nz == strlen(coded[k]) && !strcmp((char*)z, coded[k]));
-            out = base64_decode(z, nz, &nout);
-            CHECK(out && nout == k && !memcmp(out, plain, k));
-            free(out);
-            free(z);
-        }
-        for (size_t k = 0; k < 5; k++) {
-            CHECK(zmat_run(strlen(wrong[k]), (unsigned char*)wrong[k], &nout, &out, zmBase64, &ret, 0) < 0);
-        }
-        CHECK(base64_encode(in, (size_t) -1, &nz, 1) == NULL);
-        for (int mode = 1; mode <= 3; mode++) {     /* one line; lines of 72; and a last line feed */
-            for (size_t k = 50; k < 60; k++) {
-                z = base64_encode(in, k, &nz, mode);
-                CHECK(z && strlen((char*)z) == nz && (mode < 3 || z[nz - 1] == '\n') && (mode > 1 || !strchr((char*)z, '\n')));
-                out = base64_decode(z, nz, &nout);
-                CHECK(out && nout == k && !memcmp(out, in, k));
-                free(out);
-                free(z);
-            }
-        }
-        out = base64_decode((const unsigned char*)"Z m\n9 v", 7, &nout);
-        CHECK(out && nout == 3 && !memcmp(out, "foo", 3));
-        free(out);
-        CHECK(around(in, 100000, zmBase64, 1) == 133336);
-    }
-
-    /* a gzip member with every optional field (RFC 1952), and each way it can be damaged */
-    {
-        unsigned char m[300], t[300];
-        size_t at = 10, body, len;
-        unsigned long crc = 0xffffffffu;
-        CHECK(zmat_run(200, in, &nz, &z, zmGzip, &ret, 1) == 0 && nz < 200);
-        memcpy(m, z, 10);
-        m[3] = 4 | 8 | 16 | 2;
-        memcpy(m + at, "\x03\x00xyzname\0comment\0", 18);
-        at += 18;
-        for (size_t i = 0; i < at; i++) {       /* CRC-32 of the header, bit by bit */
-            crc ^= m[i];
-            for (int b = 0; b < 8; b++) {
-                crc = (crc >> 1) ^ ((crc & 1) ? 0xedb88320u : 0);
-            }
-        }
-        crc ^= 0xffffffffu;
-        m[at++] = (unsigned char)(crc & 0xff);
-        m[at++] = (unsigned char)((crc >> 8) & 0xff);
-        body = at;
-        memcpy(m + at, z + 10, nz - 10);
-        len = at + nz - 10;
-        zmat_free(&z);
-        CHECK(zmat_run(len, m, &nout, &out, zmGzip, &ret, 0) == 0 && nout == 200 && !memcmp(out, in, 200));
-        zmat_free(&out);
-        for (int k = 0; k < 9; k++) {
-            size_t l = len;
-            memcpy(t, m, len);
-            switch (k) {
-                case 0: t[1] = 0; break;                        /* not gzip */
-                case 1: t[2] = 7; break;                        /* not deflate */
-                case 2: t[3] |= 0x40; break;                    /* a reserved flag */
-                case 3: t[10] = t[11] = 0xff; break;            /* an extra field past the end */
-                case 4: t[body - 1] ^= 1; break;                /* header checksum */
-                case 5: t[len - 8] ^= 1; break;                 /* data checksum */
-                case 6: t[len - 4] ^= 1; break;                 /* length */
-                case 7: memset(t + body, 0xff, 20); break;      /* data */
-                default: l = 15; break;
-            }
-            CHECK(zmat_run(l, t, &nout, &out, zmGzip, &ret, 0) < 0 && out == NULL);
-        }
-        memcpy(t, m, len);                      /* a name, then a comment, that never end */
-        memset(t + 15, 'n', len - 15);
-        CHECK(zmat_run(len, t, &nout, &out, zmGzip, &ret, 0) < 0);
-        memcpy(t, m, len);
-        memset(t + 20, 'n', len - 20);
-        CHECK(zmat_run(len, t, &nout, &out, zmGzip, &ret, 0) < 0);
-    }
-    free(in);
-}
-
 int main(void) {
     nh5_t f;
 
@@ -663,7 +497,6 @@ int main(void) {
     remove("other.h5");
     files();
     parallel();
-    compression();
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

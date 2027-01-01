@@ -8,22 +8,18 @@
 #include <atomic>
 #include <thread>
 #ifdef NEOH5_EXTERNAL_DEFLATE
-// the host program supplies the zlib-stream codec (no zlib, miniz or zmat is compiled in)
+// the host program supplies the zlib-stream codec, and src/jdai is not compiled in
 extern "C" int neoh5_inflate_hook(const unsigned char* in, size_t n, size_t expect, unsigned char** out, size_t* outn);
 extern "C" int neoh5_deflate_hook(const unsigned char* in, size_t n, int level, int nthread, unsigned char** out,
                                   size_t* outn);
 #else
-#ifdef NO_ZLIB
-    #include "zmat/miniz.h"
-#else
-    #include <zlib.h>
-#endif
-#include "zmat/zmatlib.h"
+#include "jdai/codec.hpp"
 #endif
 
 namespace nh5 {
 
 int g_nthreads = 0;
+static std::atomic<int> g_inner_threads(1);   // threads available inside one job of pfor
 
 static int nthreads() {
     if (g_nthreads > 0) {
@@ -33,7 +29,13 @@ static int nthreads() {
     return n ? (int)std::min(n, 16u) : 4;
 }
 
+/* fn(0) ... fn(n-1) on up to nth threads; few jobs leave each of them several threads of its own */
 static void pfor(size_t n, int nth, const std::function<void(size_t)>& fn) {
+    const int workers = (int)std::min<size_t>(n ? n : 1, (size_t)std::max(nth, 1));
+    g_inner_threads = std::max(1, nthreads() / workers);
+#ifndef NEOH5_EXTERNAL_DEFLATE
+    jdai::set_threads(g_inner_threads);
+#endif
     if (n <= 1 || nth <= 1) {
         for (size_t i = 0; i < n; i++) {
             fn(i);
@@ -100,101 +102,82 @@ bool filterAvail(u16 id) {
     return id == 1 || id == 2 || id == 3 || builtinFilter(id) || userFilter(id) != nullptr;
 }
 #ifdef NEOH5_EXTERNAL_DEFLATE
-static void inflateTo(const Bytes& in, Bytes& out, size_t expect) {
+static bool inflateTo(const Bytes& in, Bytes& out, size_t expect, size_t) {
     unsigned char* ob = nullptr;
     size_t n = 0;
-
-    if (neoh5_inflate_hook(in.data(), in.size(), expect, &ob, &n) || (!ob && n)) {
+    if (neoh5_inflate_hook(in.data(), in.size(), expect ? expect : in.size() * 4, &ob, &n) || (!ob && n)) {
         free(ob);
         fail("deflate stream corrupt");
     }
-
     out.assign(ob, ob + n);
     free(ob);
+    return false;
 }
 
 static bool deflateFrom(const Bytes& in, Bytes& out, int level, int nth) {
     unsigned char* ob = nullptr;
     size_t n = 0;
-
     if (neoh5_deflate_hook(in.data(), in.size(), level, nth, &ob, &n) || !ob) {
         free(ob);
         return false;
     }
-
     out.assign(ob, ob + n);
     free(ob);
     return true;
 }
-#else
 
-static void inflateTo(const Bytes& in, Bytes& out, size_t expect) {
-    out.resize(expect ? expect : in.size() * 4 + 64);
-    z_stream z;
-    memset(&z, 0, sizeof(z));
-    if (inflateInit(&z) != Z_OK) {
-        fail("inflateInit failed");
-    }
-    z.next_in = (Bytef*)in.data();
-    z.avail_in = (uInt)in.size();
-    size_t got = 0;
-    for (;;) {
-        if (got == out.size()) {
-            out.resize(out.size() * 2 + 64);
-        }
-        z.next_out = &out[got];
-        z.avail_out = (uInt)std::min<size_t>(out.size() - got, 0x40000000);
-        int rc = inflate(&z, Z_NO_FLUSH);
-        got = (size_t)((u8*)z.next_out - out.data());
-        if (rc == Z_STREAM_END) {
-            break;
-        }
-        if (rc != Z_OK && rc != Z_BUF_ERROR) {
-            inflateEnd(&z);
-            fail("deflate stream corrupt (%d)", rc);
-        }
-        if (rc == Z_BUF_ERROR && z.avail_in == 0) {
-            break;
+static void shuffle(const u8* s, u8* d, size_t n, size_t es) {
+    for (size_t b = 0; b < es; b++) {
+        for (size_t k = 0; k < n; k++) {
+            d[b * n + k] = s[k * es + b];
         }
     }
-    inflateEnd(&z);
-    out.resize(got);
+}
+
+static void unshuffle(const u8* s, u8* d, size_t n, size_t es) {
+    for (size_t b = 0; b < es; b++) {
+        for (size_t k = 0; k < n; k++) {
+            d[k * es + b] = s[b * n + k];
+        }
+    }
+}
+#else
+/* Inflate into out. expect is the size if it is known, else 0. With shuffle > 1 (and a known
+ * size) the bytes of elements of that size are put back in order on the way; returns whether
+ * they were. */
+static bool inflateTo(const Bytes& in, Bytes& out, size_t expect, size_t shuffle) {
+    if (expect) {
+        try {
+            out.resize(expect);
+            if (jdai::codec::zlib_decompress_into(in.data(), in.size(), out.data(), expect, shuffle)) {
+                return shuffle > 1;
+            }
+        } catch (jdai::codec::BadData&) {
+            // damaged, or longer than expected
+        }
+    }
+    try {
+        out = jdai::codec::zlib_decompress(in.data(), in.size());
+    } catch (jdai::codec::BadData& e) {
+        fail("deflate stream corrupt (%s)", e.what());
+    }
+    return false;
 }
 
 static bool deflateFrom(const Bytes& in, Bytes& out, int level, int nth) {
-    if (level <= 0 || in.size() < (8u << 20) || nth <= 1) {
-        uLongf n = compressBound((uLong)in.size());
-        out.resize(n);
-        if (compress2(&out[0], &n, in.data(), (uLong)in.size(), level < 0 ? 6 : level) != Z_OK) {
-            return false;
-        }
-        out.resize(n);
-        return true;
-    }
-    // large buffer: zmat's block-parallel zlib (one standard zlib stream)
-    union {
-        int i;
-        struct {
-            char c, n, s, t;
-        } p;
-    } fl;
-    fl.i = 0;
-    fl.p.c = (char)(-(level > 9 ? 9 : level));
-    fl.p.n = (char)std::min(nth, 64);
-    fl.p.s = 0;
-    fl.p.t = 1;
-    size_t outsz = 0;
-    unsigned char* ob = nullptr;
-    int ret = 0;
-    if (zmat_run_indexed(in.size(), (unsigned char*)in.data(), &outsz, &ob, zmZlib, &ret, fl.i, nullptr, nullptr) || !ob) {
-        if (ob) {
-            free(ob);
-        }
-        return false;
-    }
-    out.assign(ob, ob + outsz);
-    free(ob);
+    jdai::codec::ParallelOptions o;
+    o.level = std::max(0, std::min(level, 9));
+    o.nthread = nth;
+    out = jdai::codec::zlib_compress(in.data(), in.size(), o);
     return true;
+}
+
+static void shuffle(const u8* s, u8* d, size_t n, size_t es) {
+    jdai::codec::shuffle_bytes(s, d, n, es);
+}
+
+static void unshuffle(const u8* s, u8* d, size_t n, size_t es) {
+    jdai::codec::unshuffle_bytes(s, d, n, es);
 }
 #endif
 
@@ -204,8 +187,6 @@ static const char* filterName(const Filter& f) {
     return !f.name.empty() ? f.name.c_str() : (f.id < 7 ? known[f.id] : "unnamed");
 }
 
-static int g_inner_threads = 1;   // threads available inside one chunk task
-
 void unfilter(const std::vector<Filter>& fl, u32 mask, Bytes& buf, size_t expect) {
     for (int i = (int)fl.size() - 1; i >= 0; i--) {
         if (mask & (1u << i)) {
@@ -214,8 +195,13 @@ void unfilter(const std::vector<Filter>& fl, u32 mask, Bytes& buf, size_t expect
         const Filter& f = fl[i];
         switch (f.id) {
             case 1: {
+                // a shuffle keeps the size, and is undone together with the inflating
+                const bool shuffled = i == 1 && fl[0].id == 2;
+                const size_t es = shuffled && !(mask & 1) && !fl[0].cd.empty() ? fl[0].cd[0] : 0;
                 Bytes o;
-                inflateTo(buf, o, i == 0 ? expect : buf.size() * 4);
+                if (inflateTo(buf, o, i == 0 || shuffled ? expect : 0, es > 1 && expect % es == 0 ? es : 0)) {
+                    i--;
+                }
                 buf.swap(o);
                 break;
             }
@@ -226,13 +212,8 @@ void unfilter(const std::vector<Filter>& fl, u32 mask, Bytes& buf, size_t expect
                 }
                 size_t n = buf.size() / es;
                 Bytes o(buf.size());
-                for (size_t b = 0; b < es; b++) {
-                    const u8* s = &buf[b * n];
-                    for (size_t k = 0; k < n; k++) {
-                        o[k * es + b] = s[k];
-                    }
-                }
-                memcpy(&o[n * es], &buf[n * es], buf.size() - n * es);
+                unshuffle(buf.data(), o.data(), n, es);
+                memcpy(o.data() + n * es, buf.data() + n * es, buf.size() - n * es);
                 buf.swap(o);
                 break;
             }
@@ -304,13 +285,8 @@ void applyFilters(const std::vector<Filter>& fl, Bytes& buf, u32& mask, size_t e
                 }
                 size_t n = buf.size() / es;
                 Bytes o(buf.size());
-                for (size_t b = 0; b < es; b++) {
-                    u8* d = &o[b * n];
-                    for (size_t k = 0; k < n; k++) {
-                        d[k] = buf[k * es + b];
-                    }
-                }
-                memcpy(&o[n * es], &buf[n * es], buf.size() - n * es);
+                shuffle(buf.data(), o.data(), n, es);
+                memcpy(o.data() + n * es, buf.data() + n * es, buf.size() - n * es);
                 buf.swap(o);
                 break;
             }
@@ -1562,8 +1538,6 @@ void Dataset::write(const Type& mt, const Shape& fsel, const Shape& msel, const 
     }
     bool heavy = !filters.empty() || n * fs > (32u << 20);
     int nth = (heavy && !ft.hasvlen()) ? std::min<int>(nthreads(), (int)tasks.size()) : 1;
-    int saved = g_inner_threads;
-    g_inner_threads = nth > 1 ? 1 : nthreads();
     std::mutex wm;
     pfor(tasks.size(), nth, [&](size_t ti) {
         const std::vector<u64>& sc = tasks[ti];
@@ -1625,7 +1599,6 @@ void Dataset::write(const Type& mt, const Shape& fsel, const Shape& msel, const 
         f->write(c.addr, cb.data(), cb.size());
         chunks[sc] = c;
     });
-    g_inner_threads = saved;
 }
 
 void Dataset::flush() {

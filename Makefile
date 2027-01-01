@@ -1,13 +1,13 @@
 # NeoH5 - build the library, tools and tests
 #   make            static + shared library and tools
-#   make MINIZ=1    no external dependency (bundled miniz instead of zlib)
 #   make test       run the test-suite (needs python3 + h5py + numpy)
 CXX      ?= g++
 CC       ?= gcc
 AR       ?= ar
 OPT      ?= -O2
-CXXFLAGS += -std=c++11 $(OPT) -fPIC -fvisibility=hidden -Wall -Wextra -Iinclude -Isrc -DNEOH5_BUILD
-CFLAGS   += $(OPT) -fPIC -fvisibility=hidden -DNO_LZMA -DNO_LZ4 -DNO_BLOSC2 -DNO_ZSTD -Isrc/zmat
+# the bundled jdai code gets a namespace of its own, so that a program may contain jdai as well
+CXXFLAGS += -std=c++11 $(OPT) -fPIC -fvisibility=hidden -Wall -Wextra -Iinclude -Isrc -Isrc/jdai/include -DNEOH5_BUILD \
+            -Djdai=neoh5_jdai
 LIBS      = -lpthread
 PYTHON   ?= python3
 
@@ -23,26 +23,16 @@ ifneq (,$(findstring NT,$(UNAME)))
 endif
 
 SRC  = src/file.cpp src/dtype.cpp src/space.cpp src/group.cpp src/filters.cpp src/dataset.cpp src/virtual.cpp src/capi.cpp src/h5api.cpp
-CSRC = src/zmat/zmatlib.c
-ifeq ($(MINIZ),1)
-  CXXFLAGS += -DNO_ZLIB
-  CFLAGS   += -DNO_ZLIB -D_LARGEFILE64_SOURCE=1
-  CSRC     += src/zmat/miniz.c
-else
-  LIBS     += -lz
-endif
+JDAI = src/jdai/deflate.cpp src/jdai/threads.cpp
 
-OBJ = $(SRC:src/%.cpp=build/%.o) $(CSRC:src/%.c=build/%.o)
+OBJ = $(SRC:src/%.cpp=build/%.o) $(JDAI:src/%.cpp=build/%.o)
 TOOLS = bin/nh5ls
 
 all: lib/libneoh5.a $(SHLIB) $(TOOLS)
 
-build/%.o: src/%.cpp src/nh5.hpp src/handles.hpp include/neoh5.h include/neoh5_hdf5.h
+build/%.o: src/%.cpp src/nh5.hpp src/handles.hpp include/neoh5.h include/neoh5_hdf5.h $(wildcard src/jdai/*.hpp src/jdai/include/jdai/*.hpp)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-build/%.o: src/%.c
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c $< -o $@
 
 lib/libneoh5.a: $(OBJ)
 	@mkdir -p lib
@@ -61,12 +51,11 @@ test: all
 clean:
 	rm -rf build lib bin
 
-# source formatting; vendored miniz is left as its upstream wrote it
+# source formatting; src/jdai is left as tools/import_jdai.py wrote it
 ASTYLE    ?= astyle
 # capi.cpp and h5api.cpp keep their extern "C" bodies at column 0, which astyle 3.1 would
 # indent; they are formatted by hand in the same style
-PRETTYSRC := $(filter-out src/capi.cpp src/h5api.cpp,$(wildcard src/*.cpp src/*.hpp include/*.h tools/*.c)) \
-             src/zmat/zmatlib.c src/zmat/zmatlib.h
+PRETTYSRC := $(filter-out src/capi.cpp src/h5api.cpp,$(wildcard src/*.cpp src/*.hpp include/*.h tools/*.c))
 
 pretty:
 	$(ASTYLE) --style=attach --indent=spaces=4 --indent-modifiers --indent-switches --indent-preproc-block \

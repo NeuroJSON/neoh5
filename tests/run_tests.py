@@ -19,7 +19,7 @@ results = []
 sys.stdout.reconfigure(errors="replace")
 exe = ".exe" if os.name == "nt" else ""
 cc, cxx = shlex.split(os.environ.get("CC") or "gcc"), shlex.split(os.environ.get("CXX") or "g++")
-link = shlex.split(os.environ.get("NEOH5_LINK") or "-lz -lpthread")
+link = shlex.split(os.environ.get("NEOH5_LINK") or "-lpthread")
 inc, libdir = "/usr/include/hdf5/serial", "/usr/lib/x86_64-linux-gnu/hdf5/serial"
 sanitize = [a for a in cxx if a.startswith("-fsanitize")]
 if sanitize:                    # Python has to load the sanitizers' run time before the library
@@ -183,7 +183,7 @@ def identifiers():
 
 
 def native():
-    """the native C API and the compression functions; its files read with h5py"""
+    """the native C API; its files read with h5py"""
     import h5py
     import numpy as np
     d = folder("native")
@@ -204,6 +204,47 @@ def native():
                 and h["a/d/again"] == h["a/b/c"] and h5py.check_enum_dtype(h["choices"].dtype) == {"one": 1, "two": 2}
                 and h["words"].asstr()[1] == "be\u03b2ta" and h["empty"].shape is None)
     report("the native API's file, read by libhdf5", good)
+
+
+def codec():
+    """the DEFLATE and shuffle code: its streams read with zlib, and zlib's of every kind read with it"""
+    import zlib
+    d = folder("codec")
+    source, out = os.path.join(here, "codec_test.cpp"), os.path.join(d, "codec" + exe)
+    jdai = os.path.join(root, "src", "jdai")
+    rc, text = call([*cxx, "-std=c++11", "-O1", "-Djdai=neoh5_jdai", "-I" + jdai, "-I" + os.path.join(jdai, "include"), source,
+                     os.path.join(root, "lib", "libneoh5.a"), "-o", out, *link])
+    if rc:
+        return report("build of codec_test.cpp", False, text)
+    text = b"".join(b"%d: %d, " % (i % 977, i * i % 10007) for i in range(60000))
+    noise = b"".join(zlib.crc32(b"%d" % i).to_bytes(4, "little") for i in range(60000))
+    names = []
+
+    def put(name, raw, level, strategy, bits=15, flush=None):
+        names.append(name)
+        for end, wbits in (("z", bits), ("gz", bits + 16)):
+            c = zlib.compressobj(level, zlib.DEFLATED, wbits, 9, strategy)
+            part = flush or len(raw) + 1
+            z = b"".join(c.compress(raw[i:i + part]) + (c.flush(zlib.Z_FULL_FLUSH) if flush else b"") for i in range(0, len(raw), part))
+            with open(os.path.join(d, name + "." + end), "wb") as f:
+                f.write(z + c.flush())
+        with open(os.path.join(d, name + ".raw"), "wb") as f:
+            f.write(raw)
+    for k, raw in enumerate((text, noise, text[:100000] + noise[:100000] + bytes(200000), b"", b"a")):
+        for level in (0, 1, 6, 9):
+            put("level%d_%d" % (level, k), raw, level, zlib.Z_DEFAULT_STRATEGY)
+        for strategy in (zlib.Z_FILTERED, zlib.Z_HUFFMAN_ONLY, getattr(zlib, "Z_RLE", 3), getattr(zlib, "Z_FIXED", 4)):
+            put("strategy%d_%d" % (strategy, k), raw, 6, strategy)
+        put("window_%d" % k, raw, 6, zlib.Z_DEFAULT_STRATEGY, 9)
+        put("flushed_%d" % k, raw * 4, 6, zlib.Z_DEFAULT_STRATEGY, 15, 50000)
+    rc, text = call([out, d, *names])
+    for n in sorted(os.listdir(d)) if not rc else []:
+        if n.startswith("out_") and n.endswith(".raw"):
+            base = os.path.join(d, n[:-4])
+            raw, z, gz = [open(base + e, "rb").read() for e in (".raw", ".z", ".gz")]
+            if zlib.decompress(z) != raw or zlib.decompress(gz, 31) != raw:
+                rc, text = 1, text + "zlib reads %s differently\n" % n
+    report("DEFLATE and byte shuffle, against zlib", rc == 0, text)
 
 
 def damage():
@@ -229,7 +270,7 @@ jobs = [corpus,
         lambda: python("write: NeoH5 files read by libhdf5", "test_write.py", os.path.join(work, "w")),
         lambda: python("features beyond the corpus", "test_features.py", os.path.join(work, "f")),
         lambda: python("old forms, damaged chunks, limits", "test_formats.py", os.path.join(work, "o")),
-        compat, lambda: api("values"), lambda: api("objects"), lambda: api("convert"), identifiers, native, damage]
+        compat, lambda: api("values"), lambda: api("objects"), lambda: api("convert"), identifiers, native, codec, damage]
 
 
 def guarded(job):

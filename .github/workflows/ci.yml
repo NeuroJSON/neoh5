@@ -23,18 +23,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: gcc, zlib
+          - name: gcc
             make: CXX=g++ CC=gcc
-          - name: gcc, miniz
-            make: CXX=g++ CC=gcc MINIZ=1
-          - name: clang, zlib
+          - name: clang
             make: CXX=clang++ CC=clang
     steps:
       - uses: actions/checkout@v6
       - name: Install libhdf5 (the reference), h5py and numpy
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends zlib1g-dev libhdf5-dev hdf5-tools
+          sudo apt-get install -y --no-install-recommends libhdf5-dev hdf5-tools
           python3 -m venv "$HOME/py"
           "$HOME/py/bin/pip" install numpy h5py
           echo "$HOME/py/bin" >> "$GITHUB_PATH"
@@ -52,7 +50,7 @@ jobs:
       - name: Install libhdf5 (the reference), h5py and numpy
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends zlib1g-dev libhdf5-dev hdf5-tools
+          sudo apt-get install -y --no-install-recommends libhdf5-dev hdf5-tools
           python3 -m venv "$HOME/py"
           "$HOME/py/bin/pip" install numpy h5py
           echo "$HOME/py/bin" >> "$GITHUB_PATH"
@@ -94,5 +92,5 @@ jobs:
           msystem: UCRT64
           path-type: inherit
           install: make mingw-w64-ucrt-x86_64-gcc
-      - run: make -j4 MINIZ=1 CXX=g++ CC=gcc
-      - run: make test MINIZ=1 CXX=g++ CC=gcc PYTHON="$(cygpath -u "$pythonLocation")/python.exe"
+      - run: make -j4 CXX=g++ CC=gcc
+      - run: make test CXX=g++ CC=gcc PYTHON="$(cygpath -u "$pythonLocation")/python.exe"
