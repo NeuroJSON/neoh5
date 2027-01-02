@@ -8,7 +8,7 @@ neoh5 - Python bindings for NeoH5 (an independent HDF5 implementation)
     with neoh5.File("new.h5", "w") as f:
         f.create_dataset("a/b", data=np.arange(10), chunks=(5,), compression=4)
 
-JData files (.pmat) are opened the same way, for reading.
+JData files (.pmat) are created, read and changed the same way.
 
 Only numpy and ctypes are needed. The shared library is located from
 NEOH5_LIB, next to this package, or in ../../lib relative to it.
