@@ -1279,12 +1279,12 @@ Bytes File::gget(u64 col, u32 idx) {
 }
 
 void File::gput(const u8* data, size_t n, u64& col, u32& idx) {
-    std::lock_guard<std::mutex> lk(gmtx);
     if (jw) {
         col = jdText(this, data, n);
         idx = (u32)n;
         return;
     }
+    std::lock_guard<std::mutex> lk(gmtx);
     size_t need = 8 + sl + (n + 7) / 8 * 8;
     if (gcol == UNDEF || gused + need > gbuf.size() || gnext == 0xffff) {
         if (gcol != UNDEF) {

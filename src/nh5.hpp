@@ -480,6 +480,8 @@ struct Cached {
     Bytes data;
     bool dirty = false;         // newer than the file
     u64 used = 0;               // when, for choosing what to drop
+    u64 put = 0;                // elements written since it was stored
+    bool full = false;          // as many as it has: most likely it is finished
 };
 
 struct Store {
@@ -616,6 +618,7 @@ struct File : std::enable_shared_from_this<File> {
     u64 eofSaved = UNDEF;         // end-of-file last written to the superblock
     u64 userblock = 0;
     std::vector<Bytes> bufs;      // memory of chunks that were dropped, to be used again
+    u64 fullsz = 0, fulls = 0;    // the finished ones among them, and their number
     u64 cachesz = 0, tick = 0;    // bytes of decoded chunks in memory, and a clock for their use
     std::mutex cmtx;              // of these two
     /* small writes past what the file holds are put together in memory first (File::write) */

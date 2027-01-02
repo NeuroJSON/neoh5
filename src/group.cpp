@@ -684,14 +684,25 @@ Attr decodeAttr(const Bytes& raw, File* f) {
     auto take = [&](size_t n) {
         size_t m = ver == 1 ? (n + 7) / 8 * 8 : n;
         r.need(m);
-        Bytes b(r.p, r.p + n);
+        const u8* p = r.p;
         r.skip(m);
-        return b;
+        return p;
     };
-    Bytes nb = take(ns), tb = take(ts), sb = take(ss);
-    a.name = nb.empty() ? std::string() : std::string((const char*)nb.data(), strnlen((const char*)nb.data(), nb.size()));
-    a.type = decodeTypeMsg(tb, (fl & 1) ? 2 : 0, f);
-    a.shape = decodeShape((fl & 2) ? sharedMsg(f, M_SPACE, sb) : sb, f->sl);
+    const u8* const nb = take(ns), *const tb = take(ts), *const sb = take(ss);
+    if (ns) {
+        a.name.assign((const char*)nb, strnlen((const char*)nb, ns));
+    }
+    if (fl & 1) {
+        a.type = decodeTypeMsg(Bytes(tb, tb + ts), 2, f);
+    } else {
+        Rd t = f->rd(tb, ts);
+        a.type = decodeType(t, f);
+    }
+    if (!(fl & 2) && ss >= 4 && sb[0] == 2 && !sb[1] && !sb[3]) {     // a single value
+        a.shape.cls = 1;
+    } else {
+        a.shape = decodeShape((fl & 2) ? sharedMsg(f, M_SPACE, Bytes(sb, sb + ss)) : Bytes(sb, sb + ss), f->sl);
+    }
     /* the values are stored in the message itself: a size beyond it is a corrupt message */
     const u64 np = a.shape.npoints(), es = a.type->size;
 

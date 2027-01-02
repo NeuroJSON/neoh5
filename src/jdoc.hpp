@@ -121,6 +121,10 @@ struct Bj {
         }
     }
     u64 size(u64& at) const {                       // a length or count, with its marker
+        if (at + 1 < n && p[at] == 'U') {
+            at += 2;
+            return p[at - 1];
+        }
         const char m = mark(at);
         if (!isInt(m)) {
             fail("BJData: a length is not an integer");

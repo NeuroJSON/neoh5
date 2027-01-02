@@ -280,6 +280,25 @@ static bool flatten(const Bj& b, Ref r, size_t level, Flat& o) {
     return ok && o.dims[level] == n;
 }
 JArrayP Doc::list(Ref r, const Head& h, int) {
+    if (!h.type && !h.counted && h.data < b.n && b.p[h.data] == 'S') {     // most likely all are texts
+        Bytes o;
+        size_t k = 0;
+        u64 at = h.data;
+        while (b.noops(at) == 'S') {
+            at++;
+            const u64 len = b.size(at);
+            b.need(at, len);
+            if (o.size() < 16 * (k + 1)) {
+                o.resize(std::max<size_t>(1024, 2 * o.size()));
+            }
+            putId(&o[16 * k++], len, at, len);
+            at += len;
+        }
+        if (b.noops(at) == ']') {
+            o.resize(16 * k);
+            return fromRows(textType(), shapeOf(std::vector<u64>(1, k), false), o);
+        }
+    }
     u64 n = 0, text = 0, typed = 0, len = 0;
     char m = 0;
     bool even = true;
@@ -1178,9 +1197,36 @@ static bool attrOf(Doc& d, Ref c, const std::string& p, Attr& a) {      // false
 static void attributes(Doc& d, Ref info, const std::string& path, Node& n) {
     const std::string base = member(path, "_DataInfo_");
     i64 order = 0;
+    std::map<char, Bytes> num;                      // the type of each kind of number, as a message has it
     d.b.each(info, d.b.head(info.at), [&](const std::string & k, u64, Ref c) -> u64 {
         if (k == "_DataReplaces_" || k.empty() || k[0] == ':') {
             return 0;
+        }
+        if (c.m && strchr("iUIulmLMhdD", c.m)) {    // a plain number: what encodeAttr would make of it
+            Bytes& t = num[c.m];
+            const size_t w = (size_t)width(c.m);
+            if (t.empty()) {
+                Wr tw;
+                encodeType(tw, *markType(c.m));
+                t = tw.b;
+            }
+            d.b.need(c.at, w);
+            const size_t ns = k.size() + 1;
+            if (ns < 65536) {
+                Bytes v(9 + ns + t.size() + 4 + w, 0);
+                v[0] = 3;
+                putle(&v[2], ns, 2);
+                putle(&v[4], t.size(), 2);
+                v[6] = 4;
+                v[8] = 1;
+                memcpy(&v[9], k.data(), k.size());
+                memcpy(&v[9 + ns], t.data(), t.size());
+                v[9 + ns + t.size()] = 2;
+                memcpy(&v[13 + ns + t.size()], d.b.p + c.at, w);
+                n.add(M_ATTR, v);
+                n.msgs.back().corder = (u16)order++;
+                return 0;
+            }
         }
         const std::string p = member(base, k);
         c = d.real(c, p);

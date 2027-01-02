@@ -1119,10 +1119,21 @@ struct Emit {
         }
         if (s.dims.size() == 1 && n && !i0.any()) {
             b('[');
+            size_t at = text.size();
             for (u64 j = 0; j < n; j++) {
                 const u8* p = heap(v.p + 16 * j, k, r);
-                str(p, (size_t)k);
+                if (text.size() - at < k + 10) {
+                    text.resize(at + (size_t)k + 10 + std::max<size_t>(65536, at / 2));
+                }
+                u8* q = &text[at];
+                const char m = intMark(k);
+                q[0] = 'S';
+                q[1] = (u8)m;
+                putle(q + 2, k, width(m));
+                memcpy(q + 2 + width(m), p, (size_t)k);
+                at += 2 + width(m) + (size_t)k;
             }
+            text.resize(at);
             b(']');
             return;
         }

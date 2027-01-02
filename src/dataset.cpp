@@ -1169,12 +1169,25 @@ void Dataset::keep(const std::vector<u64>& sc, const std::shared_ptr<Cached>& c)
     e = c;
 }
 
+/* counts a chunk among the finished ones, or no more; the caller holds cmtx or is alone */
+static void finished(File* f, Cached& c, bool yes) {
+    if (c.full != yes) {
+        c.full = yes;
+        f->fullsz += yes ? c.data.size() : (u64)0 - c.data.size();
+        f->fulls += yes ? 1 : (u64)0 - 1;
+    }
+    if (!yes) {
+        c.put = 0;
+    }
+}
+
 void Dataset::dropChunk(const std::vector<u64>& sc) {
     std::lock_guard<std::mutex> lk(mtx);
     auto it = cache.find(sc);
     if (it != cache.end()) {
         std::lock_guard<std::mutex> l2(node->f->cmtx);
         node->f->cachesz -= it->second->data.size();
+        finished(node->f, *it->second, false);
         cache.erase(it);
     }
 }
@@ -1278,6 +1291,9 @@ void Dataset::storeChunks(std::vector<std::pair<std::vector<u64>, std::shared_pt
         }
         v[i].second->dirty = false;
     });
+    for (auto& x : v) {
+        finished(f, *x.second, false);
+    }
 }
 
 void Dataset::syncChunks() {
@@ -1293,16 +1309,19 @@ void Dataset::syncChunks() {
 }
 
 /* Too much in memory: the chunks that were not used for longest go, down to half of the limit, so
- * that the changed ones among them are compressed side by side. */
+ * that the changed ones among them are compressed side by side. Finished chunks go much earlier, and
+ * the next ones get their memory: new pages take about as long as writing them. */
+static const u64 kFinished = LIMIT(16u << 20, 4000);
 void File::trimCache() {
     if (jw) {
         jdSpill(this);
     }
-    if (cachesz <= g_cachebytes) {
+    const bool done = fullsz > kFinished && fulls >= (u64)nthreads(), over = cachesz > g_cachebytes;
+    if (!over && !done) {
         return;
     }
     std::vector<std::pair<u64, u64> > all;      // last use, size
-    for (auto d = dsets.begin(); d != dsets.end(); ++d) {
+    for (auto d = dsets.begin(); over && d != dsets.end(); ++d) {
         for (auto it = d->second->cache.begin(); it != d->second->cache.end(); ++it) {
             all.push_back(std::make_pair(it->second->used, (u64)it->second->data.size()));
         }
@@ -1313,28 +1332,36 @@ void File::trimCache() {
         left -= all[i].second;
         before = all[i].first;
     }
+    auto goes = [&](const Cached & c) {
+        return (over && c.used <= before) || (done && c.full);
+    };
     for (auto d = dsets.begin(); d != dsets.end(); ++d) {
         Dataset& ds = *d->second;
+        std::vector<std::vector<u64> > drop;
+        for (auto it = ds.cache.begin(); it != ds.cache.end(); ++it) {
+            if (goes(*it->second)) {
+                drop.push_back(it->first);
+            }
+        }
         std::vector<std::pair<std::vector<u64>, std::shared_ptr<Cached> > > v;
         for (auto it = ds.cache.begin(); it != ds.cache.end(); ++it) {
-            if (it->second->used <= before && it->second->dirty) {
+            if (it->second->dirty && goes(*it->second)) {
                 v.push_back(*it);
             }
         }
         if (!v.empty()) {
             ds.storeChunks(v);
         }
-        for (auto it = ds.cache.begin(); it != ds.cache.end();) {
-            if (it->second->used <= before) {
-                cachesz -= it->second->data.size();
-                if (it->second.use_count() == 1 && bufs.size() < 64) {
-                    bufs.push_back(Bytes());
-                    bufs.back().swap(it->second->data);
-                }
-                ds.cache.erase(it++);
-            } else {
-                ++it;
+        v.clear();                              // (these would keep the memory from being used again)
+        for (const std::vector<u64>& sc : drop) {
+            auto it = ds.cache.find(sc);
+            cachesz -= it->second->data.size();
+            finished(this, *it->second, false);
+            if (it->second.use_count() == 1 && bufs.size() < 64) {
+                bufs.push_back(Bytes());
+                bufs.back().swap(it->second->data);
             }
+            ds.cache.erase(it);
         }
     }
 }
@@ -1855,11 +1882,13 @@ void Dataset::write(const Type& mt, const Shape& fsel, const Shape& msel, const 
         const u64 at = f->jw ? jdAlloc(f, tasks.size() * step, true) : f->alloc(tasks.size() * step);
         OutMap out(f, at, tasks.size() * step, true);
         std::vector<Chunk> made(tasks.size());
-        if (out.p) {
-            pfor(tasks.size(), nthreads(), [&](size_t t) {
+        if (out.p || f->jw) {                       // without a map: one chunk after the other through a buffer
+            Bytes one(out.p ? 0 : (size_t)step, 'N');
+            pfor(tasks.size(), out.p ? nthreads() : 1, [&](size_t t) {
                 const bool cut = f->jw && validOf(tasks[t]) < cel;
                 Bytes full(cut ? (size_t)cbytes : 0);
-                u8* const to = cut ? full.data() : out.p + t * step + head;
+                u8* const place = out.p ? out.p + t * step : one.data();
+                u8* const to = cut ? full.data() : place + head;
                 if (validOf(tasks[t]) < cel) {
                     fillpat(to, cel);
                 }
@@ -1869,8 +1898,11 @@ void Dataset::write(const Type& mt, const Shape& fsel, const Shape& msel, const 
                     });
                 }
                 made[t].addr = at + t * step + head;
-                made[t].size = cut ? jdClip(*this, tasks[t], to, out.p + t * step + head, made[t].ext) : cbytes;
+                made[t].size = cut ? jdClip(*this, tasks[t], to, place + head, made[t].ext) : cbytes;
                 made[t].mask = f->jw ? 1 : 0;
+                if (!out.p) {
+                    f->write(at + t * step, place, (size_t)step);
+                }
             });
             for (size_t t = 0; t < tasks.size(); t++) {
                 chunks[tasks[t]] = made[t];
@@ -1943,6 +1975,11 @@ void Dataset::write(const Type& mt, const Shape& fsel, const Shape& msel, const 
             storeChunk(sc, c->data, wm);
         } else {
             c->dirty = true;
+            c->put += got;
+            if (c->put >= valid && !c->full && valid == cel) {
+                std::lock_guard<std::mutex> lk(f->cmtx);
+                finished(f, *c, true);
+            }
         }
     });
     f->trimCache();
