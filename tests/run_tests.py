@@ -207,7 +207,7 @@ def native():
 
 
 def codec():
-    """the DEFLATE and shuffle code: its streams read with zlib, and zlib's of every kind read with it"""
+    """the compression code: its streams read with zlib and zstd, and theirs of every kind read with it"""
     import zlib
     d = folder("codec")
     source, out = os.path.join(here, "codec_test.cpp"), os.path.join(d, "codec" + exe)
@@ -237,14 +237,27 @@ def codec():
             put("strategy%d_%d" % (strategy, k), raw, 6, strategy)
         put("window_%d" % k, raw, 6, zlib.Z_DEFAULT_STRATEGY, 9)
         put("flushed_%d" % k, raw * 4, 6, zlib.Z_DEFAULT_STRATEGY, 15, 50000)
+    zstd = shutil.which("zstd")                 # the reference program, where there is one
+    for k in range(5) if zstd else []:
+        raw = os.path.join(d, "level6_%d" % k)
+        for level, more in ((1, []), (3, ["--no-check"]), (9, ["--check"]), (19, []), (22, ["--ultra"])):
+            name = "level6_%d.%d.zst" % (k, level)
+            if call([zstd, "-q", "-f", "-%d" % level, *more, raw + ".raw", "-o", os.path.join(d, name)])[0] == 0:
+                names.append(name)
     rc, text = call([out, d, *names])
+    made = [os.path.join(d, n) for n in sorted(os.listdir(d)) if n.startswith("zs_") and n.endswith(".zst")]
+    if zstd and not rc:
+        rc, text = call([zstd, "-d", "-q", "-f", *made])
+        for n in made if not rc else []:
+            if open(n[:-4], "rb").read() != open(n[:-4] + ".raw", "rb").read():
+                rc, text = 1, text + "zstd reads %s differently\n" % n
     for n in sorted(os.listdir(d)) if not rc else []:
         if n.startswith("out_") and n.endswith(".raw"):
             base = os.path.join(d, n[:-4])
             raw, z, gz = [open(base + e, "rb").read() for e in (".raw", ".z", ".gz")]
             if zlib.decompress(z) != raw or zlib.decompress(gz, 31) != raw:
                 rc, text = 1, text + "zlib reads %s differently\n" % n
-    report("DEFLATE and byte shuffle, against zlib", rc == 0, text)
+    report("DEFLATE, byte shuffle and Zstandard" + ("" if zstd else " (no zstd program)"), rc == 0, text)
 
 
 def damage():

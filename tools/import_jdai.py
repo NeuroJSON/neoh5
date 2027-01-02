@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Copy jdai's DEFLATE and byte-shuffle code (https://github.com/NeuroJSON/jdai) into src/jdai.
+"""Copy jdai's DEFLATE, Zstandard and byte-shuffle code (https://github.com/NeuroJSON/jdai) into src/jdai.
 
 Usage: import_jdai.py JDAI_DIRECTORY COMMIT
 
-Only the files the deflate and shuffle filters need are copied, unchanged except for the
+Only the files that the filters and the JData reader need are copied, unchanged except for the
 second line of their headers, which becomes the tag below, and mentions of files outside jdai. The commit is
 recorded in src/jdai/JDAI_COMMIT.
 Copyright (C) 2026 Qianqian Fang <q.fang at neu.edu>
@@ -13,7 +13,8 @@ import re
 import subprocess
 import sys
 
-FILES = ["include/jdai/codec.hpp", "src/bits.hpp", "src/deflate.cpp", "src/threads.cpp", "src/threads.hpp"]
+FILES = ["include/jdai/codec.hpp", "src/bits.hpp", "src/deflate.cpp", "src/threads.cpp", "src/threads.hpp",
+         "src/zstd.cpp"]
 TAG = __doc__.split("\n")[-1]         # the last line above
 dest = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "jdai")
 

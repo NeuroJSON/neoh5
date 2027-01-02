@@ -79,8 +79,8 @@ A program that already has a zlib-stream codec can compile `src/*.cpp` with
 Copyright (c) 2026 Qianqian Fang.
 
 NeoH5 is dual-licensed under **BSD-3-Clause OR GPL-3.0-or-later**: use it under either license,
-at your option. See `LICENSE-BSD.txt` and `LICENSE-GPL.txt`. The deflate and byte-shuffle
-code in `src/jdai` comes from [jdai](https://github.com/NeuroJSON/jdai), by the same author under the
+at your option. See `LICENSE-BSD.txt` and `LICENSE-GPL.txt`. The deflate, Zstandard
+and byte-shuffle code in `src/jdai` comes from [jdai](https://github.com/NeuroJSON/jdai), by the same author under the
 same licenses (`tools/import_jdai.py` updates it). The declarations in `include/neoh5_hdf5.h` follow HDF5's
 public API, whose notice is in `LICENSE-HDF5.txt`.
 

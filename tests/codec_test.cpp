@@ -1,7 +1,8 @@
 /*
  * The DEFLATE and byte-shuffle code behind the filters (src/jdai), called directly: every level,
- * sizes around its block limits, one and several threads, damaged streams. Streams that zlib made
- * (NAME.z and NAME.gz with the data in NAME.raw) are read; run_tests.py reads those written here.
+ * sizes around its block limits, one and several threads, damaged streams; the same for Zstandard. Streams that zlib made
+ * (NAME.z and NAME.gz with the data in NAME.raw) are read, and those of the zstd program (NAME.zst);
+ * run_tests.py reads those written here.
  * usage: codec_test directory name...
  * Copyright (C) 2026 Qianqian Fang <q.fang at neu.edu>
  * SPDX-License-Identifier: BSD-3-Clause OR GPL-3.0-or-later
@@ -198,6 +199,82 @@ static void damaged() {
     CHECK(refused([&]() { codec::zlib_decompress_into(out.data(), 4, out.data(), 4); }));
 }
 
+/* a Zstandard stream read in every way there is */
+static void zstd_reads(const Bytes& z, const Bytes& want) {
+    CHECK(codec::zstd_decompress(z.data(), z.size()) == want);
+    Bytes out(want.size() + 1);
+    CHECK(codec::zstd_decompress_into(z.data(), z.size(), out.data(), want.size()));
+    out.pop_back();
+    CHECK(out == want);
+    for (size_t es = 2; es <= 8 && want.size() >= 8 && want.size() % 8 == 0; es *= 2) {
+        Bytes back(want.size());
+        codec::unshuffle_bytes(want.data(), back.data(), want.size() / es, es);
+        CHECK(codec::zstd_decompress_into(z.data(), z.size(), out.data(), want.size(), es) && out == back);
+    }
+    if (!want.empty()) {
+        out.resize(want.size() + 9);
+        CHECK(!codec::zstd_decompress_into(z.data(), z.size(), out.data(), out.size()));
+        bool whole = false;
+        refused([&]() { whole = codec::zstd_decompress_into(z.data(), z.size(), out.data(), want.size() - 1); });
+        CHECK(!whole);
+        CHECK(want.size() < 2 || refused([&]() { codec::zstd_decompress(z.data(), z.size(), want.size() - 1); }));     /* 0: no limit */
+    }
+}
+
+static void zstandard(const std::string& dir) {
+    for (int threads = 1; threads <= 4; threads += 3) {
+        set_threads(threads);
+        for (int kind = 0; kind < 5; kind++) {
+            for (size_t n : {size_t(0), size_t(1), size_t(100), size_t(3000), size_t(131072), size_t(131073), size_t(1) << 20, size_t(5000000)}) {
+                const Bytes in = sample(kind, n);
+                for (int level : {1, 2, 3, 5, 7, 9, 12, 15, 19, 22}) {
+                    if (n > 200000 && level > 3) {
+                        continue;
+                    }
+                    const Bytes z = codec::zstd_compress(in.data(), n, level);
+                    zstd_reads(z, in);
+                    CHECK(z.size() <= n + n / 1000 + 100);
+                    if (threads == 4) {
+                        const std::string name = dir + "/zs_" + std::to_string(kind) + "_" + std::to_string(n) + "_" + std::to_string(level);
+                        save(name + ".zst", z);
+                        save(name + ".raw", in);
+                    }
+                }
+            }
+        }
+    }
+    set_threads(0);
+    /* frames one after the other, with one to skip between them */
+    const Bytes in = sample(4, 2000), z = codec::zstd_compress(in.data(), in.size());
+    Bytes two = z, twice = in;
+    for (int c : {0x53, 0x2a, 0x4d, 0x18, 3, 0, 0, 0, 1, 2, 3}) {
+        two.push_back((uint8_t)c);
+    }
+    two.insert(two.end(), z.begin(), z.end());
+    twice.insert(twice.end(), in.begin(), in.end());
+    zstd_reads(two, twice);
+    /* damaged: an error or other data, never a crash; cut off: always an error */
+    for (int kind = 0; kind < 5; kind++) {
+        for (int level : {1, 9}) {
+            const Bytes data = sample(kind, 3000), c = codec::zstd_compress(data.data(), data.size(), level);
+            int refusals = 0;
+            for (size_t i = 0; i < c.size(); i++) {
+                for (int m : {1, 0x80, 0xff}) {
+                    Bytes b = c, out(data.size());
+                    b[i] = (uint8_t)(b[i] ^ m);
+                    refusals += refused([&]() { codec::zstd_decompress(b.data(), b.size(), 100000); });
+                    refused([&]() { codec::zstd_decompress_into(b.data(), b.size(), out.data(), out.size(), 8); });
+                }
+            }
+            CHECK(refusals > 0);
+            for (size_t n = 1; n < c.size(); n += n < 40 ? 1 : 97) {
+                const Bytes b(c.begin(), c.begin() + (long)n);
+                CHECK(refused([&]() { codec::zstd_decompress(b.data(), b.size()); }));
+            }
+        }
+    }
+}
+
 static void headers() {
     const Bytes in = sample(4, 500), g = codec::gzip_compress(in.data(), in.size());
     Bytes m(g.begin(), g.begin() + 10), two = g;
@@ -251,8 +328,15 @@ int main(int argc, char** argv) {
     damaged();
     headers();
     threading();
+    zstandard(dir);
     for (int i = 2; i < argc; i++) {
-        from_zlib(dir, argv[i]);
+        const std::string name = argv[i];
+        const size_t n = name.size();
+        if (n > 4 && name.substr(n - 4) == ".zst") {            /* NAME.LEVEL.zst holds NAME.raw */
+            zstd_reads(load(dir + "/" + name), load(dir + "/" + name.substr(0, name.find('.')) + ".raw"));
+        } else {
+            from_zlib(dir, name);
+        }
     }
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;

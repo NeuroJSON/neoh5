@@ -23,7 +23,7 @@ ifneq (,$(findstring NT,$(UNAME)))
 endif
 
 SRC  = src/file.cpp src/dtype.cpp src/space.cpp src/group.cpp src/filters.cpp src/dataset.cpp src/virtual.cpp src/capi.cpp src/h5api.cpp
-JDAI = src/jdai/deflate.cpp src/jdai/threads.cpp
+JDAI = src/jdai/deflate.cpp src/jdai/threads.cpp src/jdai/zstd.cpp
 
 OBJ = $(SRC:src/%.cpp=build/%.o) $(JDAI:src/%.cpp=build/%.o)
 TOOLS = bin/nh5ls
