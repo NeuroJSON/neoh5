@@ -151,7 +151,7 @@ struct NBit {
 template<class F> static void eachByte(size_t size, bool be, u32 prec, u32 off, F fn) {
     for (int b = (int)((off + prec - 1) / 8); b >= (int)(off / 8); b--) {
         int lo = std::max<int>(off, 8 * b), hi = std::min<int>(off + prec, 8 * b + 8);
-        fn(be ? size - 1 - b : (size_t)b, hi - lo, lo - 8 * b);
+        fn(be ? size - 1 - b : memsz(b), hi - lo, lo - 8 * b);
     }
 }
 
@@ -167,7 +167,7 @@ static size_t nbitSize(const std::vector<u32>& cd, u64& n) {
     return size;
 }
 
-static void nbitDecode(const std::vector<u32>& cd, Bytes& buf) {
+static void nbitDecode(const std::vector<u32>& cd, Bytes& buf, size_t expect) {
     if (cd.size() > 1 && cd[1]) {
         return;
     }
@@ -176,10 +176,13 @@ static void nbitDecode(const std::vector<u32>& cd, Bytes& buf) {
     if (n > 8 * (u64)buf.size()) {          // at least a bit each
         fail("packed chunk is too short");
     }
-    Bytes out((size_t)n * size, 0);
+    if (expect && n * size > expect) {
+        fail("a packed chunk holds more than a chunk of the dataset");
+    }
+    Bytes out(memsz((u64)n * size), 0);
     BitIn in(buf.data(), buf.data() + buf.size());
     for (u64 i = 0; i < n; i++) {
-        u8* o = &out[(size_t)i * size];
+        u8* o = &out[memsz(i) * size];
         NBit w(cd);
         w.walk(0, size, [&](size_t sz, bool be, u32 prec, u32 off, size_t at) {
             eachByte(sz, be, prec, off, [&](size_t b, int nb, int sh) {
@@ -207,7 +210,7 @@ static void nbitEncode(const std::vector<u32>& cd, Bytes& buf) {
     out.reserve(buf.size() + 1);
     BitOut bits(out);
     for (u64 i = 0; i < n; i++) {
-        const u8* s = &buf[(size_t)i * size];
+        const u8* s = &buf[memsz(i) * size];
         NBit w(cd);
         w.walk(0, size, [&](size_t sz, bool be, u32 prec, u32 off, size_t at) {
             eachByte(sz, be, prec, off, [&](size_t b, int nb, int sh) {
@@ -287,7 +290,7 @@ template<class T, class B> static u64 asBits(T t) {
     return b;
 }
 
-static void soDecode(const std::vector<u32>& cd, Bytes& buf) {
+static void soDecode(const std::vector<u32>& cd, Bytes& buf, size_t expect) {
     ScaleOffset s(cd);
     if (buf.size() < SO_HEAD) {
         fail("scale-offset chunk is too short");
@@ -298,7 +301,10 @@ static void soDecode(const std::vector<u32>& cd, Bytes& buf) {
     if (bits > 8 * s.size || (bits && s.n > 8 * body / bits)) {
         fail("scale-offset chunk is too short");
     }
-    Bytes out((size_t)s.n * s.size);
+    if (expect && (u64)s.n * s.size > expect) {
+        fail("a packed chunk holds more than a chunk of the dataset");
+    }
+    Bytes out(memsz((u64)s.n * s.size));
     const bool raw = bits == 8 * s.size;        // values that did not fit fewer bits, little-endian
     const u64 ones = bits && !raw ? (1ull << bits) - 1 : 0;
     const double scale = std::pow(10.0, s.digits);
@@ -306,7 +312,7 @@ static void soDecode(const std::vector<u32>& cd, Bytes& buf) {
     for (u64 i = 0; i < s.n; i++) {
         u64 v;
         if (raw) {
-            v = getle(&buf[SO_HEAD + (size_t)i * s.size], (int)s.size);
+            v = getle(&buf[SO_HEAD + memsz(i) * s.size], (int)s.size);
         } else {
             v = bits ? in.get((int)bits) : 0;
             if (s.hasfill && bits && v == ones) {
@@ -319,7 +325,7 @@ static void soDecode(const std::vector<u32>& cd, Bytes& buf) {
                 v = asBits<double, u64>((double)(i64)v / scale + asReal<double, u64>(low));
             }
         }
-        s.store(&out[(size_t)i * s.size], v);
+        s.store(&out[memsz(i) * s.size], v);
     }
     buf.swap(out);
 }
@@ -359,7 +365,7 @@ static void soEncode(const std::vector<u32>& cd, Bytes& buf) {
     if (s.n * s.size != buf.size()) {
         fail("the scale-offset filter has to come before filters that change the size");
     }
-    std::vector<u64> v((size_t)s.n), orig;
+    std::vector<u64> v(memsz(s.n)), orig;
     std::vector<char> isfill(v.size());
     for (size_t i = 0; i < v.size(); i++) {
         v[i] = s.load(&buf[i * s.size]);
@@ -433,7 +439,7 @@ static void lzfDecode(const std::vector<u32>& cd, Bytes& buf, size_t expect) {
         unsigned c = *p++;
         if (c < 32) {
             size_t n = c + 1;
-            if ((size_t)(e - p) < n) {
+            if (memsz(e - p) < n) {
                 fail("LZF data is truncated");
             }
             out.insert(out.end(), p, p + n);
@@ -449,7 +455,7 @@ static void lzfDecode(const std::vector<u32>& cd, Bytes& buf, size_t expect) {
             if (p >= e) {
                 fail("LZF data is truncated");
             }
-            size_t dist = ((size_t)(c & 31) << 8 | *p++) + 1;
+            size_t dist = (memsz(c & 31) << 8 | *p++) + 1;
             if (dist > out.size()) {
                 fail("LZF data is corrupt");
             }
@@ -564,9 +570,9 @@ void filterParams(Filter& f, const Type& t, u64 nelem, const Bytes& fill) {
 
 void decodeBuiltin(const Filter& f, Bytes& buf, size_t expect) {
     if (f.id == F_NBIT) {
-        nbitDecode(f.cd, buf);
+        nbitDecode(f.cd, buf, expect);
     } else if (f.id == F_SCALEOFFSET) {
-        soDecode(f.cd, buf);
+        soDecode(f.cd, buf, expect);
     } else {
         lzfDecode(f.cd, buf, expect);
     }

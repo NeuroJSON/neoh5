@@ -134,7 +134,7 @@ static void relayout(Type& t, bool tofile, int so) {
         for (size_t i = 0; i < t.adims.size(); i++) {
             n *= t.adims[i];
         }
-        t.size = (size_t)(n * t.base->size);
+        t.size = memsz(n * t.base->size);
     } else if (t.cls == T_COMPOUND) {
         std::vector<size_t> ord(t.fields.size());
         for (size_t i = 0; i < ord.size(); i++) {
@@ -148,10 +148,10 @@ static void relayout(Type& t, bool tofile, int so) {
             Field& f = t.fields[ord[k]];
             size_t old = f.type->size;
             f.type = tofile ? fileLayout(f.type) : memLayout(f.type);
-            f.off = (size_t)((i64)f.off + delta);
+            f.off = memsz((i64)f.off + delta);
             delta += (i64)f.type->size - (i64)old;
         }
-        t.size = (size_t)((i64)t.size + delta);
+        t.size = memsz((i64)t.size + delta);
     }
 }
 TypeP fileLayout(const TypeP& t) {
@@ -385,7 +385,7 @@ TypeP decodeType(Rd& r, File* f) {
                 Field fl;
                 fl.name = padname(r, ver);
                 if (ver >= 3) {
-                    fl.off = (size_t)r.u(bytesfor(t->size));
+                    fl.off = memsz(r.u(bytesfor(t->size)));
                 } else {
                     fl.off = r.u4();
                 }
@@ -413,7 +413,7 @@ TypeP decodeType(Rd& r, File* f) {
                             fail("datatype size too large");
                         }
                     }
-                    a->size = (size_t)(n * fl.type->size);
+                    a->size = memsz(n * fl.type->size);
                     fl.type = a;
                 }
                 if (fl.off > t->size || fl.type->size > t->size - fl.off) {
@@ -1266,7 +1266,7 @@ static void cvt(Ctx& c, const Type& st, const u8* s, size_t ss, const Type& dt, 
                     u64 len;
                     size_t on;
                     vlenRead(c, q, len, src, on);
-                    slen = std::min<u64>(len, on);
+                    slen = (size_t)std::min<u64>(len, on);
                     isnull = !on && getle(q + 4, c.f->so) == 0;
                 } else {
                     memcpy(&mp, q, sizeof(char*));
@@ -1349,7 +1349,7 @@ static void cvt(Ctx& c, const Type& st, const u8* s, size_t ss, const Type& dt, 
             m *= st.adims[k];
         }
         for (size_t i = 0; i < n; i++) {
-            cvt(c, *st.base, s + i * ss, st.base->size, *dt.base, d + i * ds, dt.base->size, (size_t)m);
+            cvt(c, *st.base, s + i * ss, st.base->size, *dt.base, d + i * ds, dt.base->size, memsz(m));
         }
         return;
     }
@@ -1376,18 +1376,18 @@ static void cvt(Ctx& c, const Type& st, const u8* s, size_t ss, const Type& dt, 
                 src = (const u8*)h.p;
             }
             if (c.df) {
-                Bytes b((size_t)(len * dt.base->size));
+                Bytes b(memsz(len * dt.base->size));
                 c1.df = true;
-                cvt(c1, *st.base, src, st.base->size, *dt.base, b.data(), dt.base->size, (size_t)len);
+                cvt(c1, *st.base, src, st.base->size, *dt.base, b.data(), dt.base->size, memsz(len));
                 vlenWrite(c, o, len, b.data(), b.size(), false);
             } else {
                 hvl h;
-                h.len = (size_t)len;
-                h.p = len ? malloc((size_t)(len * dt.base->size)) : nullptr;
+                h.len = memsz(len);
+                h.p = len ? malloc(memsz(len * dt.base->size)) : nullptr;
                 if (len) {
-                    memset(h.p, 0, (size_t)(len * dt.base->size));
+                    memset(h.p, 0, memsz(len * dt.base->size));
                 }
-                cvt(c1, *st.base, src, st.base->size, *dt.base, (u8*)h.p, dt.base->size, (size_t)len);
+                cvt(c1, *st.base, src, st.base->size, *dt.base, (u8*)h.p, dt.base->size, memsz(len));
                 memcpy(o, &h, sizeof(h));
             }
         }

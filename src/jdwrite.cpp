@@ -152,7 +152,7 @@ struct JWriter {
         }
     }
     u64 block(u64 n, bool own) {                    // the caller holds mtx
-        u8* p = (u8*)malloc((size_t)n);
+        u8* p = (u8*)malloc(memsz(n));
         if (!p) {
             fail("out of memory");
         }
@@ -175,10 +175,10 @@ struct JWriter {
     }
     u8* find(u64 a, u64 n) const {
         const u64 k = (a - JD_MEM) >> kSlotBits, o = a & (kSlot - 1);
-        if (k >= slot.size() || !slot[(size_t)k].p || o > slot[(size_t)k].n || n > slot[(size_t)k].n - o) {
+        if (k >= slot.size() || !slot[memsz(k)].p || o > slot[memsz(k)].n || n > slot[memsz(k)].n - o) {
             return nullptr;
         }
-        return slot[(size_t)k].p + o;
+        return slot[memsz(k)].p + o;
     }
 };
 
@@ -212,11 +212,11 @@ void jdFree(File* f, u64 a) {
     }
     std::lock_guard<std::mutex> lk(w.mtx);
     const u64 k = (a - JD_MEM) >> kSlotBits;
-    if (k < w.slot.size() && w.slot[(size_t)k].own && w.slot[(size_t)k].first) {
-        const u64 n = w.slot[(size_t)k].n;
-        free(w.slot[(size_t)k].p);
+    if (k < w.slot.size() && w.slot[memsz(k)].own && w.slot[memsz(k)].first) {
+        const u64 n = w.slot[memsz(k)].n;
+        free(w.slot[memsz(k)].p);
         for (u64 i = 0; i * kSlot < n; i++) {
-            w.slot[(size_t)(k + i)] = JWriter::Slot{nullptr, 0, false, false};
+            w.slot[memsz(k + i)] = JWriter::Slot{nullptr, 0, false, false};
         }
         w.used -= n;
     }
@@ -499,7 +499,7 @@ void jdPack(const Dataset& d, const std::vector<u64>& sc, Bytes& raw, Chunk& c) 
     c.ext.clear();
     if (extentAt(d, sc) != d.st.cdims) {
         Bytes cut(raw.size());
-        cut.resize((size_t)jdClip(d, sc, raw.data(), cut.data(), c.ext));
+        cut.resize(memsz(jdClip(d, sc, raw.data(), cut.data(), c.ext)));
         raw.swap(cut);
     }
     if (kindOf(t) == K_CPX) {                       // all real parts, then all imaginary ones
@@ -544,7 +544,7 @@ const u8* jdUnpack(const Dataset& d, const Chunk& c, Bytes& tmp) {
     const u64 full = d.chunkBytes(), n = c.ext.empty() ? full : numel(c.ext) * fs;
     const bool pairs = kindOf(t) == K_CPX;
     Bytes raw, part;
-    const u8* p = d.node->f->view(c.addr, (size_t)c.size, raw);
+    const u8* p = d.node->f->view(c.addr, memsz(c.size), raw);
     if (c.mask) {
         if (c.size != n) {
             fail("a chunk has the wrong size");
@@ -554,12 +554,12 @@ const u8* jdUnpack(const Dataset& d, const Chunk& c, Bytes& tmp) {
         }
     } else {
         Bytes& o = c.ext.empty() && !pairs ? tmp : part;
-        o.resize((size_t)n);
+        o.resize(memsz(n));
         bool ok = false;
         const size_t sh = !d.filters.empty() && d.filters[0].id == 2 && !d.filters[0].cd.empty() ? d.filters[0].cd[0] : 1;
         try {
-            ok = !d.filters.empty() && d.filters.back().id == 1 ? codec::zlib_decompress_into(p, (size_t)c.size, o.data(), (size_t)n, sh)
-                 : codec::zstd_decompress_into(p, (size_t)c.size, o.data(), (size_t)n, sh);
+            ok = !d.filters.empty() && d.filters.back().id == 1 ? codec::zlib_decompress_into(p, memsz(c.size), o.data(), memsz(n), sh)
+                 : codec::zstd_decompress_into(p, memsz(c.size), o.data(), memsz(n), sh);
         } catch (std::exception& e) {
             fail("damaged compressed data: %s", e.what());
         }
@@ -569,7 +569,7 @@ const u8* jdUnpack(const Dataset& d, const Chunk& c, Bytes& tmp) {
         p = o.data();
     }
     if (pairs) {
-        Bytes j((size_t)n);
+        Bytes j(memsz(n));
         const u64 k = n / (2 * es);
         moveRun(p, es, j.data(), 2 * es, k, es);
         moveRun(p + k * es, es, j.data() + es, 2 * es, k, es);
@@ -583,10 +583,10 @@ const u8* jdUnpack(const Dataset& d, const Chunk& c, Bytes& tmp) {
         tmp.assign(p, p + n);
         return tmp.data();
     }
-    tmp.assign((size_t)full, 0);
+    tmp.assign(memsz(full), 0);
     if (!d.fill.empty()) {
         for (u64 i = 0; i < full; i += fs) {
-            memcpy(&tmp[(size_t)i], d.fill.data(), fs);
+            memcpy(&tmp[memsz(i)], d.fill.data(), fs);
         }
     }
     copyBox(p, strides(c.ext, false), tmp.data(), strides(d.st.cdims, false), c.ext, fs);
@@ -606,7 +606,7 @@ static void ownAttrs(Node& n) {
             continue;
         }
         const TypeP t = memLayout(a.type);
-        const size_t k = (size_t)a.shape.npoints();
+        const size_t k = memsz(a.shape.npoints());
         Bytes x(k * t->size, 0);
         Conv r, w;
         r.f = w.f = f;
@@ -691,13 +691,13 @@ void jdAdopt(Dataset& d) {
     if (vl) {                                       // the texts stay when the document moves
         const TypeP m = memLayout(a->type);
         const u64 n = v.size() / a->type->size;
-        Bytes x((size_t)(n * m->size), 0), y((size_t)(n * t->size), 0);
+        Bytes x(memsz(n * m->size), 0), y(memsz(n * t->size), 0);
         Conv r, w;
         r.f = w.f = f;
         r.srcfile = w.dstfile = true;
-        r.run(*a->type, v.data(), *m, x.data(), (size_t)n);
-        w.run(*m, x.data(), *t, y.data(), (size_t)n);
-        reclaim(*m, x.data(), (size_t)n);
+        r.run(*a->type, v.data(), *m, x.data(), memsz(n));
+        w.run(*m, x.data(), *t, y.data(), memsz(n));
+        reclaim(*m, x.data(), memsz(n));
         v.swap(y);
     }
     d.ftype = t;
@@ -739,7 +739,7 @@ void jdAdopt(Dataset& d) {
     std::mutex m;
     const std::vector<u64> all = strides(d.space.dims, false), in = strides(st.cdims, false);
     for (u64 left = numel(grid); left > 0; left--) {
-        Bytes b((size_t)d.chunkBytes(), 0);
+        Bytes b(memsz(d.chunkBytes()), 0);
         u64 from = 0;
         for (size_t i = 0; i < sc.size(); i++) {
             from += sc[i] * st.cdims[i] * all[i];
@@ -869,7 +869,7 @@ struct Emit {
     }
     void bytes(const Src& s) {
         if (s.p && s.n < kCopy) {
-            raw(s.p, (size_t)s.n);
+            raw(s.p, memsz(s.n));
             return;
         }
         cut();
@@ -949,7 +949,7 @@ struct Emit {
     }
     void attr(const Attr& a) {
         const TypeP t = jdStorage(a.type);
-        const size_t n = (size_t)a.shape.npoints();
+        const size_t n = memsz(a.shape.npoints());
         if (a.shape.cls && a.data.size() < n * a.type->size) {
             fail("attribute '%s' has too few bytes", a.name.c_str());
         }
@@ -1084,7 +1084,7 @@ struct Emit {
                     u64 k2;
                     const u8* p = heap(v.p + 16 * j, k2, r);
                     head(markOf(*t.base), std::vector<u64>(1, k2 / t.base->size));
-                    raw(p, (size_t)k2);
+                    raw(p, memsz(k2));
                 }
                 b(']');
                 return;
@@ -1105,7 +1105,7 @@ struct Emit {
         if (s.cls == 1) {
             const u8* p = heap(v.p, k, r);
             if (!i0.any()) {
-                str(p, (size_t)k);
+                str(p, memsz(k));
                 return;
             }
             Info i = i0;
@@ -1123,15 +1123,15 @@ struct Emit {
             for (u64 j = 0; j < n; j++) {
                 const u8* p = heap(v.p + 16 * j, k, r);
                 if (text.size() - at < k + 10) {
-                    text.resize(at + (size_t)k + 10 + std::max<size_t>(65536, at / 2));
+                    text.resize(at + memsz(k) + 10 + std::max<size_t>(65536, at / 2));
                 }
                 u8* q = &text[at];
                 const char m = intMark(k);
                 q[0] = 'S';
                 q[1] = (u8)m;
                 putle(q + 2, k, width(m));
-                memcpy(q + 2 + width(m), p, (size_t)k);
-                at += 2 + width(m) + (size_t)k;
+                memcpy(q + 2 + width(m), p, memsz(k));
+                at += 2 + width(m) + memsz(k);
             }
             text.resize(at);
             b(']');
@@ -1143,25 +1143,25 @@ struct Emit {
             e.str("string", 6);
         });
         std::unordered_map<std::string, u32> seen;
-        std::vector<u32> code((size_t)n);
+        std::vector<u32> code(memsz(n));
         b('{');
         info(i);
         key("_EnumKey_", 9);
         b('[');
         for (u64 j = 0; j < n; j++) {
             const u8* p = heap(v.p + 16 * j, k, r);
-            const auto at = seen.insert(std::make_pair(std::string((const char*)p, (size_t)k), (u32)seen.size() + 1));
+            const auto at = seen.insert(std::make_pair(std::string((const char*)p, memsz(k)), (u32)seen.size() + 1));
             if (at.second) {
-                str(p, (size_t)k);
+                str(p, memsz(k));
             }
-            code[(size_t)j] = at.first->second;
+            code[memsz(j)] = at.first->second;
         }
         b(']');
         key("_EnumValue_", 11);
         const char m = intMark(seen.size());
-        Bytes c((size_t)(n * width(m)));
+        Bytes c(memsz(n * width(m)));
         for (u64 j = 0; j < n; j++) {
-            putle(&c[(size_t)(j * width(m))], code[(size_t)j], width(m));
+            putle(&c[memsz(j * width(m))], code[memsz(j)], width(m));
         }
         head(m, s.dims);
         bytes(made(c));
@@ -1187,10 +1187,10 @@ struct Emit {
                 }
             });
             m = intMark(n);
-            Bytes o((size_t)(k * width(m)));
+            Bytes o(memsz(k * width(m)));
             for (u64 j = 0; j < k; j++) {
                 const auto it = at.find(Bytes(v.p + j * es, v.p + (j + 1) * es));
-                putle(&o[(size_t)(j * width(m))], it == at.end() ? 0 : it->second, width(m));
+                putle(&o[memsz(j * width(m))], it == at.end() ? 0 : it->second, width(m));
             }
             c = made(o);
         }
@@ -1265,7 +1265,7 @@ struct Emit {
                 schema(t, at, to, v);
                 return;
             case K_ARR: {
-                size_t left = t.adims.empty() ? 1 : (size_t)t.adims[0];
+                size_t left = t.adims.empty() ? 1 : memsz(t.adims[0]);
                 Type in(t);
                 if (t.adims.size() > 1) {
                     in.adims.erase(in.adims.begin());
@@ -1324,7 +1324,7 @@ struct Emit {
         if (mv.size() == 1 && !mv[0].how && size == t.size) {
             bytes(v);
         } else {
-            Bytes o((size_t)(n * size));
+            Bytes o(memsz(n * size));
             std::vector<Bytes> tail;
             File::HeapRef r;
             for (const Move& m : mv) {
@@ -1332,14 +1332,14 @@ struct Emit {
                     moveRun(v.p + m.from, t.size, o.data() + m.to, size, n, m.n);
                 } else if (m.how == 1) {
                     for (u64 j = 0; j < n; j++) {
-                        o[(size_t)(j * size + m.to)] = v.p[j * t.size + m.from] ? 'T' : 'F';
+                        o[memsz(j * size + m.to)] = v.p[j * t.size + m.from] ? 'T' : 'F';
                     }
                 } else {
                     Bytes at, tx;
                     for (u64 j = 0; j < n; j++) {
                         u64 k;
                         const u8* p = heap(v.p + j * t.size + m.from, k, r);
-                        putle(&o[(size_t)(j * size + m.to)], j, 4);
+                        putle(&o[memsz(j * size + m.to)], j, 4);
                         at.resize(at.size() + 4);
                         putle(&at[at.size() - 4], tx.size(), 4);
                         tx.insert(tx.end(), p, p + k);
@@ -1445,7 +1445,7 @@ struct Emit {
         if (d.st.cls == 0) {
             s = Src{d.st.inl.data(), 0, n, nullptr};
         } else if (none || d.st.cls == 2) {
-            Bytes v((size_t)n);
+            Bytes v(memsz(n));
             blank(d, v);
             const std::vector<u64> all = strides(d.space.dims, false), in = strides(d.st.cdims, false);
             for (auto it = d.chunks.begin(); it != d.chunks.end(); ++it) {
@@ -1465,13 +1465,13 @@ struct Emit {
         } else {
             s = memory(&d.st.addr, n);
             if (!s.p && !(jdPlain(t) || k == K_ENUM) ) {        // back to memory: its place may not stay
-                Bytes v((size_t)n);
+                Bytes v(memsz(n));
                 f->read(s.at, v.data(), v.size());
                 d.st.addr = jdAlloc(f, n);
                 f->write(d.st.addr, v.data(), v.size());
                 s = memory(&d.st.addr, n);
             } else if (!s.p && (n < kCopy || k == K_ENUM)) {
-                Bytes v((size_t)n);
+                Bytes v(memsz(n));
                 f->read(s.at, v.data(), v.size());
                 s = made(v);
             }
@@ -1550,7 +1550,7 @@ struct Emit {
                 if (d.fill.empty()) {
                     b('Z');
                 } else if (k == K_CPX) {
-                    Bytes v((size_t)d.chunkBytes());
+                    Bytes v(memsz(d.chunkBytes()));
                     blank(d, v);
                     d.storeChunk(sc, v, mx);
                     it = d.chunks.find(sc);
@@ -1827,9 +1827,9 @@ static void writeAll(File* f, const std::vector<Copy>& v, u64 end) {
             pfor(cut.size() - 1, nthreads(), [&](size_t k) {
                 for (size_t i = cut[k]; i < cut[k + 1]; i++) {
                     if (w[i].p) {
-                        memcpy(out + w[i].to, w[i].p, (size_t)w[i].n);
+                        memcpy(out + w[i].to, w[i].p, memsz(w[i].n));
                     } else {
-                        memset(out + w[i].to, 'N', (size_t)w[i].n);
+                        memset(out + w[i].to, 'N', memsz(w[i].n));
                     }
                 }
             });
@@ -1853,7 +1853,7 @@ static void writeAll(File* f, const std::vector<Copy>& v, u64 end) {
             go();
         }
         if (c.p && c.n >= (256u << 10)) {
-            f->put(c.to, c.p, (size_t)c.n);
+            f->put(c.to, c.p, memsz(c.n));
             continue;
         }
         if (buf.empty()) {
@@ -1865,7 +1865,7 @@ static void writeAll(File* f, const std::vector<Copy>& v, u64 end) {
             u64 left = c.n;
             while (left) {                          // (a large gap in pieces)
                 const u64 k = std::min<u64>(left, 1u << 20);
-                buf.insert(buf.end(), (size_t)k, 'N');
+                buf.insert(buf.end(), memsz(k), 'N');
                 left -= k;
                 if (buf.size() >= (1u << 20)) {
                     const u64 next = at + buf.size();
@@ -1993,7 +1993,7 @@ static void store(File* f, bool closing, bool spill) {
         pos += s.n;
     }
     for (const Patch& p : e.patch) {
-        putle(&e.text[(size_t)(e.seg[p.at.seg].at + p.at.off)], placeOf(e, p.to, pos) - placeOf(e, p.from, pos) + (u64)p.add, p.w);
+        putle(&e.text[memsz(e.seg[p.at.seg].at + p.at.off)], placeOf(e, p.to, pos) - placeOf(e, p.from, pos) + (u64)p.add, p.w);
     }
     for (const auto& x : fix) {
         const Patch& p = x.second;
@@ -2013,7 +2013,7 @@ static void store(File* f, bool closing, bool spill) {
                 f->cover(0, f->eof);
             }
             held.push_back(Bytes());
-            c.p = f->view(s.at, (size_t)s.n, held.back());
+            c.p = f->view(s.at, memsz(s.n), held.back());
         }
         v.push_back(c);
     }

@@ -235,7 +235,7 @@ void Dataset::loadVirtual() {
             if (k >= vmaps.size()) {
                 fail("the mappings of a virtual dataset are damaged");
             }
-            return vmaps[(size_t)k].*what;
+            return vmaps[memsz(k)].*what;
         };
         m.file = fl & 4 ? "." : name(1, &VMap::file);
         m.dset = name(2, &VMap::dset);

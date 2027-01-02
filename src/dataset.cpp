@@ -15,6 +15,10 @@ extern "C" int neoh5_deflate_hook(const unsigned char* in, size_t n, int level, 
                                   size_t* outn);
 #else
 #include "jdai/codec.hpp"
+#if defined(__EMSCRIPTEN__) && defined(__EMSCRIPTEN_PTHREADS__)
+    #include "jdai/threads.hpp"
+    #define NEOH5_KEPT_THREADS
+#endif
 #endif
 
 namespace nh5 {
@@ -23,6 +27,9 @@ int g_nthreads = 0;
 static std::atomic<int> g_inner_threads(1);   // threads available inside one job of pfor
 
 int nthreads() {
+#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+    return 1;                       // WebAssembly without threads: none can start
+#endif
     if (g_nthreads > 0) {
         return g_nthreads;
     }
@@ -62,14 +69,21 @@ void pfor(size_t n, int nth, const std::function<void(size_t)>& fn) {
             }
         }
     };
+#ifdef NEOH5_KEPT_THREADS
+    // a browser's page cannot start a thread and wait for it in one call: jdai keeps the ones it has
+    jdai::fork_join(std::min<size_t>(n, (size_t)nth), [&](size_t) {
+        work();
+    });
+#else
     std::vector<std::thread> th;
-    for (int k = 1; k < nth && (size_t)k < n; k++) {
+    for (int k = 1; k < nth && memsz(k) < n; k++) {
         th.push_back(std::thread(work));
     }
     work();
     for (size_t k = 0; k < th.size(); k++) {
         th[k].join();
     }
+#endif
     if (!err.empty()) {
         throw Error(err);
     }
@@ -693,7 +707,16 @@ void Dataset::loadChunks() {
     if (loaded) {
         return;
     }
+    try {
+        readIndex();
+    } catch (...) {                 // a part of the index would pass for all of it the next time
+        chunks.clear();
+        treenodes.clear();
+        throw;
+    }
     loaded = true;
+}
+void Dataset::readIndex() {
     if (node->jd) {
         if (node->jd->places) {
             node->jd->places(chunks);
@@ -778,10 +801,10 @@ void Dataset::loadChunks() {
                 if (memcmp(q, "FADB", 4)) {
                     fail("bad fixed array data block");
                 }
-                readElems(f, q + pre, (size_t)nent, esz, filt, 0, emit);
+                readElems(f, q + pre, memsz(nent), esz, filt, 0, emit);
             } else {
                 u64 np = (nent + psz - 1) / psz;
-                size_t bm = (size_t)((np + 7) / 8);
+                size_t bm = memsz((np + 7) / 8);
                 Bytes t2;
                 const u8* q = f->view(dba, pre + bm, t2);
                 if (memcmp(q, "FADB", 4)) {
@@ -791,10 +814,10 @@ void Dataset::loadChunks() {
                 u64 pa = dba + pre + bm + 4;
                 for (u64 pg = 0; pg < np; pg++) {
                     u64 ne = std::min(psz, nent - pg * psz);
-                    if (bits[pg / 8] & (0x80 >> (pg % 8))) {
+                    if (bits[memsz(pg / 8)] & (0x80 >> (pg % 8))) {
                         Bytes t3;
                         const u8* e = f->view(pa, ne * esz, t3);
-                        readElems(f, e, (size_t)ne, esz, filt, pg * psz, emit);
+                        readElems(f, e, memsz(ne), esz, filt, pg * psz, emit);
                     }
                     pa += psz * esz + 4;
                 }
@@ -838,7 +861,7 @@ void Dataset::loadChunks() {
                 sd += sndb[u];
             }
             int ibnsb = 2 * log2floor(sbminp);
-            size_t ndba = (size_t)(2 * (sbminp - 1));
+            size_t ndba = memsz(2 * (sbminp - 1));
             size_t nsba = nsblks > ibnsb ? nsblks - ibnsb : 0;
             int aoff = (maxbits + 7) / 8;
             u64 pgn = 1ull << pgbits;
@@ -876,7 +899,7 @@ void Dataset::loadChunks() {
                 chunks[sc] = c;
             };
             Bytes ti;
-            size_t ibsz = 4 + 2 + f->so + ibe * esz + (ndba + nsba) * f->so + 4;
+            size_t ibsz = memsz(4 + 2 + f->so + ibe * esz + ((u64)ndba + nsba) * f->so + 4);
             const u8* ib = f->view(iba, ibsz, ti);
             if (memcmp(ib, "EAIB", 4)) {
                 fail("bad extensible array index block");
@@ -906,13 +929,13 @@ void Dataset::loadChunks() {
                     if (memcmp(e, "EADB", 4)) {
                         fail("bad extensible array data block");
                     }
-                    readElems(f, e + pre, (size_t)nel, esz, filt, ibe + base, emit);
+                    readElems(f, e + pre, memsz(nel), esz, filt, ibe + base, emit);
                 } else {
                     u64 pa = a + pre + 4;
                     for (u64 pg = 0; pg * pgn < nel; pg++) {
                         Bytes t2;
                         const u8* e = f->view(pa, pgn * esz, t2);
-                        readElems(f, e, (size_t)pgn, esz, filt, ibe + base + pg * pgn, emit);
+                        readElems(f, e, memsz(pgn), esz, filt, ibe + base + pg * pgn, emit);
                         pa += pgn * esz + 4;
                     }
                 }
@@ -923,15 +946,15 @@ void Dataset::loadChunks() {
                 }
                 if (s < ibnsb) {
                     for (u64 j = 0; j < sndb[s]; j++) {
-                        dblock(dba[(size_t)(sdblk[s] + j)], snel[s], sstart[s] + j * snel[s]);
+                        dblock(dba[memsz(sdblk[s] + j)], snel[s], sstart[s] + j * snel[s]);
                     }
                 } else {
                     u64 sa = sba[s - ibnsb];
                     if (udef(sa)) {
                         continue;
                     }
-                    size_t npg = snel[s] > pgn ? (size_t)(snel[s] / pgn) : 0;
-                    size_t bm = npg ? (size_t)(sndb[s] * ((npg + 7) / 8)) : 0;
+                    size_t npg = snel[s] > pgn ? memsz(snel[s] / pgn) : 0;
+                    size_t bm = npg ? memsz(sndb[s] * ((npg + 7) / 8)) : 0;
                     size_t pre = 4 + 2 + f->so + aoff;
                     Bytes t2;
                     const u8* e = f->view(sa, pre + bm + sndb[s] * f->so, t2);
@@ -984,7 +1007,7 @@ static u64 writeChunkTree(File* f, const std::map<std::vector<u64>, Chunk>& ch, 
         return UNDEF;
     }
     int rank = (int)cd.size();
-    size_t K2 = 2 * (size_t)f->chunkK;
+    size_t K2 = 2 * memsz(f->chunkK);
     size_t ks = 8 + 8 * (rank + 1);
     size_t nodesz = 8 + 2 * f->so + K2 * f->so + (K2 + 1) * ks;
     struct Ent {
@@ -1270,12 +1293,12 @@ void Dataset::storeChunks(std::vector<std::pair<std::vector<u64>, std::shared_pt
             idirty = true;
             if (out.p) {
                 pfor(add.size(), nthreads(), [&](size_t i) {
-                    memcpy(out.p + i * step + head, v[add[i]].second->data.data(), (size_t)size);
+                    memcpy(out.p + i * step + head, v[add[i]].second->data.data(), memsz(size));
                     v[add[i]].second->dirty = false;
                 });
             } else {
                 for (size_t i = 0; i < add.size(); i++) {
-                    f->write(at + i * step + head, v[add[i]].second->data.data(), (size_t)size);
+                    f->write(at + i * step + head, v[add[i]].second->data.data(), memsz(size));
                     v[add[i]].second->dirty = false;
                 }
             }
@@ -1393,18 +1416,18 @@ void Dataset::read(const Type& mt, const Shape& fsel, const Shape& msel, void* v
     cv.srcfile = true;
     auto xfer = [&](const u8 * s, u8 * d, u64 k) {
         if (noconv) {
-            memcpy(d, s, (size_t)(k * fs));
+            memcpy(d, s, memsz(k * fs));
         } else {
-            cv.run(ft, s, mt, d, (size_t)k);
+            cv.run(ft, s, mt, d, memsz(k));
         }
     };
     Bytes fillbuf;
     auto fillsrc = [&](u64 k) -> const u8* {
         if (fillbuf.size() < k * fs) {
-            fillbuf.assign((size_t)(k * fs), 0);
+            fillbuf.assign(memsz(k * fs), 0);
             if (!fill.empty())
                 for (u64 i = 0; i < k; i++) {
-                    memcpy(&fillbuf[(size_t)(i * fs)], fill.data(), fs);
+                    memcpy(&fillbuf[memsz(i * fs)], fill.data(), fs);
                 }
         }
         return fillbuf.data();
@@ -1433,9 +1456,9 @@ void Dataset::read(const Type& mt, const Shape& fsel, const Shape& msel, void* v
                 return fillsrc(k);
             }
             if (st.cls == 0) {
-                return &st.inl[(size_t)(eoff * fs)];
+                return &st.inl[memsz(eoff * fs)];
             }
-            return f->view(st.addr + eoff * fs, (size_t)(k * fs), tmp);
+            return f->view(st.addr + eoff * fs, memsz(k * fs), tmp);
         };
         // gather (file element offset, ordinal, count)
         std::vector<Piece> segs;
@@ -1547,12 +1570,12 @@ void Dataset::read(const Type& mt, const Shape& fsel, const Shape& msel, void* v
         }
         const u32 mask = chunkMask(sc, c);
         if (filters.empty() || mask == ~0u) {
-            return f->view(c.addr, (size_t)cbytes, tmp);
+            return f->view(c.addr, memsz(cbytes), tmp);
         }
         Bytes raw;
-        const u8* p = f->view(c.addr, (size_t)c.size, raw);
+        const u8* p = f->view(c.addr, memsz(c.size), raw);
         tmp.assign(p, p + c.size);
-        unfilter(filters, mask, tmp, (size_t)cbytes);
+        unfilter(filters, mask, tmp, memsz(cbytes));
         if (!all && keeps) {
             hold = std::make_shared<Cached>();
             hold->data.swap(tmp);
@@ -1626,10 +1649,10 @@ void Dataset::read(const Type& mt, const Shape& fsel, const Shape& msel, void* v
         if (!cdat) {
             const u8* fp = fillsrc(0);
             (void)fp;
-            fb.assign((size_t)cbytes, 0);
+            fb.assign(memsz(cbytes), 0);
             if (!fill.empty())
                 for (u64 i = 0; i < cel; i++) {
-                    memcpy(&fb[(size_t)(i * fs)], fill.data(), fs);
+                    memcpy(&fb[memsz(i * fs)], fill.data(), fs);
                 }
             cdat = fb.data();
         }
@@ -1717,9 +1740,9 @@ void Dataset::write(const Type& mt, const Shape& fsel, const Shape& msel, const 
     cv.dstfile = true;
     auto xfer = [&](const u8 * s, u8 * d, u64 k) {
         if (noconv) {
-            memcpy(d, s, (size_t)(k * fs));
+            memcpy(d, s, memsz(k * fs));
         } else {
-            cv.run(mt, s, ft, d, (size_t)k);
+            cv.run(mt, s, ft, d, memsz(k));
         }
     };
     int r = space.rank();
@@ -1728,7 +1751,7 @@ void Dataset::write(const Type& mt, const Shape& fsel, const Shape& msel, const 
     bool isbox = fsel.box(bs, bc);
     auto fillpat = [&](u8 * d, u64 k) {
         if (fill.empty()) {
-            memset(d, 0, (size_t)(k * fs));
+            memset(d, 0, memsz(k * fs));
         } else
             for (u64 i = 0; i < k; i++) {
                 memcpy(d + i * fs, fill.data(), fs);
@@ -1745,7 +1768,7 @@ void Dataset::write(const Type& mt, const Shape& fsel, const Shape& msel, const 
             for (u64 o = 0; o < total && !z.empty(); o += z.size()) {
                 u64 k = std::min<u64>(z.size(), total - o);
                 fillpat(z.data(), k / fs);
-                f->write(st.addr + o, z.data(), (size_t)k);
+                f->write(st.addr + o, z.data(), memsz(k));
             }
             node->find(M_LAYOUT)->data = encodeLayout(st);
             node->dirty = true;
@@ -1776,7 +1799,7 @@ void Dataset::write(const Type& mt, const Shape& fsel, const Shape& msel, const 
                 OutMap out(f, st.addr + p.coff * fs, p.n * fs, st.cls == 1 && !ft.hasvlen());
                 if (out.p) {
                     const u64 part = (2u << 20) / fs + 1;
-                    pfor((size_t)((p.n + part - 1) / part), nthreads(), [&](size_t t) {
+                    pfor(memsz((p.n + part - 1) / part), nthreads(), [&](size_t t) {
                         const u64 o = t * part;
                         mm.each(p.ord + o, std::min(part, p.n - o), [&](u64 mo, u64 so, u64 k) {
                             xfer(buf + mo * ms, out.p + (o + so) * fs, k);
@@ -1786,18 +1809,18 @@ void Dataset::write(const Type& mt, const Shape& fsel, const Shape& msel, const 
                 }
             }
             if (st.cls == 1 && noconv && mm.linear) {    // the caller's buffer as it is: one write
-                f->write(st.addr + p.coff * fs, buf + (mm.base + p.ord) * ms, (size_t)(p.n * fs));
+                f->write(st.addr + p.coff * fs, buf + (mm.base + p.ord) * ms, memsz(p.n * fs));
                 continue;
             }
             const u64 STEP = std::max<u64>(1, (16u << 20) / fs);
             for (u64 o = 0; o < p.n; o += STEP) {
                 u64 k = std::min(STEP, p.n - o);
-                tmp.resize((size_t)(k * fs));
+                tmp.resize(memsz(k * fs));
                 mm.each(p.ord + o, k, [&](u64 mo, u64 so, u64 kk) {
-                    xfer(buf + mo * ms, &tmp[(size_t)(so * fs)], kk);
+                    xfer(buf + mo * ms, &tmp[memsz(so * fs)], kk);
                 });
                 if (st.cls == 0) {
-                    memcpy(&st.inl[(size_t)((p.coff + o) * fs)], tmp.data(), tmp.size());
+                    memcpy(&st.inl[memsz((p.coff + o) * fs)], tmp.data(), tmp.size());
                 } else {
                     f->write(st.addr + (p.coff + o) * fs, tmp.data(), tmp.size());
                 }
@@ -1857,7 +1880,7 @@ void Dataset::write(const Type& mt, const Shape& fsel, const Shape& msel, const 
     int nth = (heavy && !ft.hasvlen()) ? std::min<int>(nthreads(), (int)tasks.size()) : 1;
     bool grows = false;                     // the last chunks may get more elements later
     for (int d = 0; d < r; d++) {
-        grows |= (size_t)d < space.maxdims.size() && space.maxdims[d] != space.dims[d];
+        grows |= memsz(d) < space.maxdims.size() && space.maxdims[d] != space.dims[d];
     }
     const bool keeps = cbytes <= g_cachebytes / 2;
     auto validOf = [&](const std::vector<u64>& sc) {
@@ -1883,10 +1906,10 @@ void Dataset::write(const Type& mt, const Shape& fsel, const Shape& msel, const 
         OutMap out(f, at, tasks.size() * step, true);
         std::vector<Chunk> made(tasks.size());
         if (out.p || f->jw) {                       // without a map: one chunk after the other through a buffer
-            Bytes one(out.p ? 0 : (size_t)step, 'N');
+            Bytes one(out.p ? 0 : memsz(step), 'N');
             pfor(tasks.size(), out.p ? nthreads() : 1, [&](size_t t) {
                 const bool cut = f->jw && validOf(tasks[t]) < cel;
-                Bytes full(cut ? (size_t)cbytes : 0);
+                Bytes full(cut ? memsz(cbytes) : 0);
                 u8* const place = out.p ? out.p + t * step : one.data();
                 u8* const to = cut ? full.data() : place + head;
                 if (validOf(tasks[t]) < cel) {
@@ -1901,7 +1924,7 @@ void Dataset::write(const Type& mt, const Shape& fsel, const Shape& msel, const 
                 made[t].size = cut ? jdClip(*this, tasks[t], to, place + head, made[t].ext) : cbytes;
                 made[t].mask = f->jw ? 1 : 0;
                 if (!out.p) {
-                    f->write(at + t * step, place, (size_t)step);
+                    f->write(at + t * step, place, memsz(step));
                 }
             });
             for (size_t t = 0; t < tasks.size(); t++) {
@@ -1948,13 +1971,13 @@ void Dataset::write(const Type& mt, const Shape& fsel, const Shape& msel, const 
                 }
             } else if (old.addr != UNDEF) {
                 Bytes raw;
-                const u8* p = f->view(old.addr, (size_t)old.size, raw);
+                const u8* p = f->view(old.addr, memsz(old.size), raw);
                 c->data.assign(p, p + old.size);
                 if (!filters.empty()) {
-                    unfilter(filters, old.mask, c->data, (size_t)cbytes);
+                    unfilter(filters, old.mask, c->data, memsz(cbytes));
                 }
             } else {
-                c->data.resize((size_t)cbytes);
+                c->data.resize(memsz(cbytes));
                 if (got < cel && !(cleared && fill.empty())) {
                     fillpat(c->data.data(), cel);
                 }
@@ -1968,7 +1991,7 @@ void Dataset::write(const Type& mt, const Shape& fsel, const Shape& msel, const 
         for (size_t i = 0; i < ps.size(); i++) {
             const Piece& p = ps[i];
             mm.each(p.ord, p.n, [&](u64 mo, u64 so, u64 k) {
-                xfer(buf + mo * ms, &c->data[(size_t)((p.coff + so) * fs)], k);
+                xfer(buf + mo * ms, &c->data[memsz((p.coff + so) * fs)], k);
             });
         }
         if (all || !keeps) {
@@ -2210,7 +2233,7 @@ DatasetP createDataset(File* f, const TypeP& mtype, const Shape& sp, const DCrea
             st.cdims.resize(r);
             for (int d = 0; d < r; d++) {
                 u64 v = sp.dims[d];
-                if (sp.maxdims.size() > (size_t)d && sp.maxdims[d] == UNDEF && v < 64) {
+                if (sp.maxdims.size() > memsz(d) && sp.maxdims[d] == UNDEF && v < 64) {
                     v = 1024;
                 }
                 st.cdims[d] = std::max<u64>(1, v);
@@ -2241,7 +2264,7 @@ DatasetP createDataset(File* f, const TypeP& mtype, const Shape& sp, const DCrea
             if (!st.cdims[d]) {
                 fail("chunk dimensions must be positive");
             }
-            if (sp.maxdims.size() > (size_t)d && sp.maxdims[d] != UNDEF && st.cdims[d] > sp.maxdims[d] && sp.maxdims[d] > 0) {
+            if (sp.maxdims.size() > memsz(d) && sp.maxdims[d] != UNDEF && st.cdims[d] > sp.maxdims[d] && sp.maxdims[d] > 0) {
                 fail("chunk dimension exceeds maximum dimension");
             }
         }
@@ -2249,7 +2272,7 @@ DatasetP createDataset(File* f, const TypeP& mtype, const Shape& sp, const DCrea
         if (total > 60000) {
             fail("compact datasets are limited to 64 KiB");
         }
-        st.inl.assign((size_t)total, 0);
+        st.inl.assign(memsz(total), 0);
     }
     // fill value in file encoding
     Bytes fill;
@@ -2282,7 +2305,7 @@ DatasetP createDataset(File* f, const TypeP& mtype, const Shape& sp, const DCrea
     }
     if (layout == 0 && hasfill)
         for (u64 i = 0; i < sp.npoints(); i++) {
-            memcpy(&st.inl[(size_t)(i * ft->size)], fill.data(), ft->size);
+            memcpy(&st.inl[memsz(i * ft->size)], fill.data(), ft->size);
         }
     if (layout == 1) {
         if (total && f->jw) {

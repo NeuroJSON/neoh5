@@ -178,7 +178,7 @@ static TypeP predef(nh5_t id) {
         return TypeP();
     }
     u64 k = (u64)id & 0xffffffffffull;
-    return k < t.size() ? t[(size_t)k] : TypeP();
+    return k < t.size() ? t[memsz(k)] : TypeP();
 }
 
 TypeP typeOf(nh5_t id) {
@@ -487,10 +487,10 @@ int nh5_child(nh5_t group, int64_t i, char* name, size_t cap, int* kind) {
     NodeP n;
     locOf(group, f, n);
     std::vector<Link> v = listLinks(*n);
-    if (i < 0 || (size_t)i >= v.size()) {
+    if (i < 0 || memsz(i) >= v.size()) {
         fail("index out of range");
     }
-    const Link& l = v[(size_t)i];
+    const Link& l = v[memsz(i)];
     if (name && cap) {
         snprintf(name, cap, "%s", l.name.c_str());
     }
@@ -642,7 +642,7 @@ nh5_t nh5_type_array(nh5_t base, int rank, const uint64_t* dims) {
         t->adims.push_back(dims[i]);
         n *= dims[i];
     }
-    t->size = (size_t)(n * b->size);
+    t->size = memsz(n * b->size);
     return newType(t);
     NH5_CATCH("nh5_type_array", -1)
 }
@@ -742,7 +742,7 @@ int nh5_type_info(nh5_t type, nh5_typeinfo* info) {
 int nh5_type_field(nh5_t type, int i, char* name, size_t cap, size_t* off, nh5_t* ftype) {
     NH5_TRY
     TypeP t = typeOf(type);
-    if (i < 0 || (size_t)i >= t->fields.size()) {
+    if (i < 0 || memsz(i) >= t->fields.size()) {
         fail("field index out of range");
     }
     if (name && cap) {
@@ -938,7 +938,7 @@ int nh5_read(nh5_t h, nh5_t memtype, const uint64_t* start, const uint64_t* coun
         Conv c;
         c.f = e->file.get();
         c.srcfile = true;
-        c.run(*a.type, a.data.data(), *mt, (u8*)buf, (size_t)n);
+        c.run(*a.type, a.data.data(), *mt, (u8*)buf, memsz(n));
         return 0;
     }
     fail("not a dataset or attribute");
@@ -1057,13 +1057,13 @@ int nh5_attr_name(nh5_t node, int64_t i, char* name, size_t cap) {
     NodeP n;
     locOf(node, f, n);
     std::vector<Attr> v = listAttrs(*n);
-    if (i < 0 || (size_t)i >= v.size()) {
+    if (i < 0 || memsz(i) >= v.size()) {
         fail("attribute index out of range");
     }
     if (name && cap) {
-        snprintf(name, cap, "%s", v[(size_t)i].name.c_str());
+        snprintf(name, cap, "%s", v[memsz(i)].name.c_str());
     }
-    return (int)v[(size_t)i].name.size();
+    return (int)v[memsz(i)].name.size();
     NH5_CATCH("nh5_attr_name", -1)
 }
 
@@ -1107,11 +1107,11 @@ int nh5_attr_write(nh5_t node, const char* name, nh5_t type, int rank, const uin
     }
     a.shape = shapeOf(rank, dims, nullptr);
     u64 np = a.shape.npoints();
-    a.data.assign((size_t)(np * a.type->size), 0);
+    a.data.assign(memsz(np * a.type->size), 0);
     Conv c;
     c.f = f;
     c.dstfile = true;
-    c.run(*mt, (const u8*)buf, *a.type, a.data.data(), (size_t)np);
+    c.run(*mt, (const u8*)buf, *a.type, a.data.data(), memsz(np));
     a.cset = mt->cls == T_STRING ? mt->cset : 0;
     putAttr(*n, a);
     return 0;
@@ -1132,7 +1132,7 @@ int nh5_attr_delete(nh5_t node, const char* name) {
 
 int nh5_reclaim(nh5_t type, void* buf, uint64_t n) {
     NH5_TRY
-    reclaim(*typeOf(type), (u8*)buf, (size_t)n);
+    reclaim(*typeOf(type), (u8*)buf, memsz(n));
     return 0;
     NH5_CATCH("nh5_reclaim", -1)
 }

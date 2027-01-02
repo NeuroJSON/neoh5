@@ -139,7 +139,7 @@ struct Bj {
     std::string text(u64& at) const {               // length and bytes, as in a key or after S
         const u64 k = size(at);
         need(at, k);
-        std::string s((const char*)p + at, (size_t)k);
+        std::string s((const char*)p + at, memsz(k));
         at += k;
         return s;
     }
@@ -523,7 +523,7 @@ static inline void copyBox(const u8* s, const std::vector<u64>& ss, u8* d, const
                 so += c[i] * ss[i];
                 o += c[i] * ds[i];
             }
-            memcpy(d + o * es, s + so * es, (size_t)(n[z] * es));
+            memcpy(d + o * es, s + so * es, memsz(n[z] * es));
             size_t k = z;
             while (k > 0 && ++c[k - 1] == n[k - 1]) {
                 c[--k] = 0;
@@ -556,28 +556,28 @@ static inline void copyBox(const u8* s, const std::vector<u64>& ss, u8* d, const
     }
 }
 static inline Bytes toRows(const u8* s, const std::vector<u64>& dims, bool col, size_t es) {
-    Bytes b((size_t)(numel(dims) * es));
+    Bytes b(memsz(numel(dims) * es));
     copyBox(s, strides(dims, col), b.data(), strides(dims, false), dims, es);
     return b;
 }
 /* real parts, then imaginary parts -> pairs */
 static inline Bytes joinPlanes(const u8* s, u64 n, size_t es) {
-    Bytes b((size_t)(2 * n * es));
+    Bytes b(memsz(2 * n * es));
     moveRun(s, es, b.data(), 2 * es, n, es);
     moveRun(s + n * es, es, b.data() + es, 2 * es, n, es);
     return b;
 }
 static inline Bytes converted(const Type& from, const u8* s, const Type& to, u64 n) {
-    Bytes b((size_t)(n * to.size));
+    Bytes b(memsz(n * to.size));
     Conv c;
-    c.run(from, s, to, b.data(), (size_t)n);
+    c.run(from, s, to, b.data(), memsz(n));
     return b;
 }
 
 /* ---------------------------------------------------------------- codecs */
 static inline Bytes unbase64(const u8* p, u64 n) {
     Bytes b;
-    b.reserve((size_t)(n / 4 * 3));
+    b.reserve(memsz(n / 4 * 3));
     u32 v = 0;
     int k = 0;
     for (u64 i = 0; i < n && p[i] != '='; i++) {
@@ -619,11 +619,11 @@ struct Coding {
                 const u64 lim = i + 1 == names.size() ? expect : 0;
                 Bytes o;
                 if (c == "zlib") {
-                    o = codec::zlib_decompress(p, (size_t)n, (size_t)lim);
+                    o = codec::zlib_decompress(p, memsz(n), memsz(lim));
                 } else if (c == "gzip") {
-                    o = codec::gzip_decompress(p, (size_t)n, (size_t)lim);
+                    o = codec::gzip_decompress(p, memsz(n), memsz(lim));
                 } else if (c == "zstd") {
-                    o = codec::zstd_decompress(p, (size_t)n, (size_t)lim);
+                    o = codec::zstd_decompress(p, memsz(n), memsz(lim));
                 } else if (c == "base64") {
                     o = unbase64(p, n);
                 } else if (c == "identity" || c.empty()) {
@@ -645,7 +645,7 @@ struct Coding {
         }
         if (shuffle > 1) {
             Bytes o(b);                             // (bytes after the last whole element stay)
-            codec::unshuffle_bytes(b.data(), o.data(), b.size() / (size_t)shuffle, (size_t)shuffle);
+            codec::unshuffle_bytes(b.data(), o.data(), b.size() / memsz(shuffle), memsz(shuffle));
             b.swap(o);
         } else if (shuffle < 0) {
             fail("bit-shuffled data are not supported");
@@ -790,7 +790,7 @@ struct Doc {
         if (k < 1 || k > j.roots.size()) {
             fail("the record replacing %s is missing", path.c_str());
         }
-        const Ref rec = j.roots[(size_t)k - 1];
+        const Ref rec = j.roots[memsz(k) - 1];
         std::string of;
         Ref v;
         if (rec.m == '{') {
@@ -989,7 +989,7 @@ struct Doc {
                 off += sc[i] * cd[i] * ss[i];
                 ext[i] = std::min(cd[i], dims[i] - sc[i] * cd[i]);
             }
-            out.assign((size_t)(numel(cd) * es), 0);
+            out.assign(memsz(numel(cd) * es), 0);
             copyBox(base + off * es, ss, out.data(), strides(cd, false), ext, es);
             return true;
         };
@@ -1000,7 +1000,7 @@ struct Doc {
 inline Bytes Doc::all(JArray& a) {
     const u64 n = a.space.npoints();
     if (a.tile) {
-        Bytes o((size_t)(n * a.type->size)), t;
+        Bytes o(memsz(n * a.type->size)), t;
         const std::vector<u64>& d = a.space.dims, & cd = a.cdims;
         std::vector<u64> sc(d.size(), 0), ext(d.size());
         const std::vector<u64> ds = strides(d, false), cs = strides(cd, false);
@@ -1011,9 +1011,9 @@ inline Bytes Doc::all(JArray& a) {
                 ext[i] = std::min(cd[i], d[i] - sc[i] * cd[i]);
             }
             if (!a.tile(sc, t)) {
-                t.assign((size_t)(numel(cd) * a.type->size), 0);
+                t.assign(memsz(numel(cd) * a.type->size), 0);
             }
-            copyBox(t.data(), cs, &o[(size_t)(off * a.type->size)], ds, ext, a.type->size);
+            copyBox(t.data(), cs, &o[memsz(off * a.type->size)], ds, ext, a.type->size);
             size_t k = d.size();
             while (k > 0 && ++sc[k - 1] * cd[k - 1] >= d[k - 1]) {
                 sc[--k] = 0;

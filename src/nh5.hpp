@@ -16,6 +16,7 @@
 #define NEOH5_CORE_HPP
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -56,6 +57,13 @@ struct Error : std::runtime_error {
     explicit Error(const std::string& m) : std::runtime_error(m) {}
 };
 [[noreturn]] void fail(const char* fmt, ...);
+/* a size or an index in memory: where size_t has 32 bits, one that does not fit is an error and not cut off */
+template<class T> inline size_t memsz(T n) {
+    if (sizeof(size_t) < 8 && (u64)n > ((size_t) - 1) / 2) {
+        fail("%llu bytes or elements are more than a 32-bit program can hold", (unsigned long long)n);
+    }
+    return (size_t)n;
+}
 
 /* links and virtual datasets followed through nested calls: more are a loop */
 struct LoopError : Error {
@@ -114,8 +122,8 @@ struct Rd {
     const u8* p, *b, *e;
     int so, sl;                  // size of offsets / lengths
     Rd(const u8* d, size_t n, int so_ = 8, int sl_ = 8) : p(d), b(d), e(d + n), so(so_), sl(sl_) {}
-    void need(size_t n) const {
-        if ((size_t)(e - p) < n) {
+    void need(u64 n) const {
+        if ((u64)(e - p) < n) {
             fail("truncated metadata");
         }
     }
@@ -145,9 +153,9 @@ struct Rd {
         u64 v = u(sl);
         return (sl < 8 && v == (UNDEF >> (64 - 8 * sl))) ? UNDEF : v;
     }
-    void skip(size_t n) {
+    void skip(u64 n) {
         need(n);
-        p += n;
+        p += (size_t)n;
     }
     void sig(const char* s) {
         need(4);
@@ -535,6 +543,7 @@ struct Dataset {
     explicit Dataset(const NodeP& n);
     void load();                // parse messages
     void loadChunks();
+    void readIndex();
     std::shared_ptr<Cached> cached(const std::vector<u64>& sc);   // null: not in memory
     void keep(const std::vector<u64>& sc, const std::shared_ptr<Cached>& c);
     void storeChunks(std::vector<std::pair<std::vector<u64>, std::shared_ptr<Cached> > >& v);
@@ -645,8 +654,8 @@ struct File : std::enable_shared_from_this<File> {
     ~File();
     static std::shared_ptr<File> open(const std::string& p, bool rw);
     static std::shared_ptr<File> create(const std::string& p, bool excl, u64 userblock = 0);
-    void read(u64 a, void* buf, size_t n);
-    const u8* view(u64 a, size_t n, Bytes& tmp);
+    void read(u64 a, void* buf, u64 size);
+    const u8* view(u64 a, u64 size, Bytes& tmp);
     void cover(u64 a, u64 n);   // map again when [a, a + n) lies past the map (single-threaded)
     void write(u64 a, const void* buf, size_t n, bool meta = false);      // meta: not an array's data
     u8* mapOut(u64 a, u64 n);   // memory to write a large range through, or null

@@ -92,7 +92,7 @@ bool Shape::box(std::vector<u64>& start, std::vector<u64>& count) const {
         start[i] = s.start[i];
         count[i] = s.count[i] * s.block[i];
     }
-    for (size_t i = 0; i < offset.size() && i < (size_t)r; i++) {
+    for (size_t i = 0; i < offset.size() && i < memsz(r); i++) {
         start[i] += offset[i];
     }
     return true;

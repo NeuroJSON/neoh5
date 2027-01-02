@@ -274,6 +274,32 @@ def chunks():
         d.id.write_direct_chunk((0,), __import__("zlib").compress(np.arange(100000, dtype="<i4").tobytes()))
     with neoh5.File(q) as f:
         attempt("a chunk with too many elements", lambda: list(f["x"][:4]) == [0, 1, 2, 3])
+    # an index that can be read in part only is an error each time, and not chunks that were never written
+    q = path("chunk_index.h5")
+    with h5py.File(q, "w", libver=("v110", "v110")) as h:
+        h.create_dataset("x", data=np.arange(3000), chunks=(2,), maxshape=(None,))
+    with open(q, "r+b") as raw:
+        at = raw.read().rindex(b"EADB")
+        raw.seek(at)
+        raw.write(b"none")
+    with neoh5.File(q) as f:
+        for k in ("once", "twice"):
+            refused("a damaged chunk index, read " + k, lambda: f["x"][()], "bad")
+        d = f["x"]
+        for k in ("once", "twice"):
+            refused("the same dataset, read " + k, lambda: d[()], "bad")
+    # a packed chunk cannot ask for more memory than a chunk of its dataset has
+    q = path("chunk_wide.h5")
+    with h5py.File(q, "w") as h:
+        h5d.create(h.id, b"x", t, h5s.create_simple((4000,)), pl).write(h5s.ALL, h5s.ALL, a)
+    with open(q, "r+b") as raw:
+        b = bytearray(raw.read())
+        k = b.index(struct.pack("<III", 1000, 1, 4))    # the filter's parameters: elements, class, size
+        b[k:k + 4] = struct.pack("<I", 1400)
+        raw.seek(0)
+        raw.write(b)
+    with neoh5.File(q) as f:
+        refused("a packed chunk larger than a chunk", lambda: f["x"][()], "packed chunk")
 
 
 # ------------------------------------------------------------------------------------------

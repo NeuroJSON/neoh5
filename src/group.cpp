@@ -164,7 +164,7 @@ struct FHeap {
             size_t esz = f->so;
             size_t hdr = 4 + 1 + f->so + offb;
             Bytes t;
-            size_t nent = (size_t)nrows * width;
+            size_t nent = memsz((u64)nrows * width);
             const u8* p = f->view(ia, hdr + nent * esz + 4, t);
             if (memcmp(p, "FHIB", 4)) {
                 fail("bad fractal heap indirect block");
@@ -199,7 +199,7 @@ struct FHeap {
         }
         int type = (id[0] >> 4) & 3;
         if (type == 0) {
-            if (n < (size_t)(1 + offb + lenb)) {
+            if (n < memsz(1 + offb + lenb)) {
                 fail("bad fractal heap identifier");
             }
             u64 off = getle(id + 1, offb), len = getle(id + 1 + offb, lenb);
@@ -220,19 +220,19 @@ struct FHeap {
             return Bytes(id + 2, id + 2 + l);
         }
         // huge object
-        if (!filtlen && n >= (size_t)(1 + f->so + f->sl)) {
+        if (!filtlen && n >= memsz(1 + f->so + f->sl)) {
             u64 a = getle(id + 1, f->so), l = getle(id + 1 + f->so, f->sl);
             if (l > f->fileSize()) {
                 fail("huge heap object is larger than the file");
             }
-            Bytes b(l);
+            Bytes b(memsz(l));
             f->read(a, b.data(), l);
             return b;
         }
         u64 hid = getle(id + 1, std::min<size_t>(n - 1, 8));
         Bytes out;
         bt2Iterate(f, hugebt, [&](const u8 * rec, size_t rl) {
-            if (rl <= (size_t)(f->so + f->sl)) {
+            if (rl <= memsz(f->so + f->sl)) {
                 fail("bad record of a huge heap object");
             }
             u64 a = getle(rec, f->so), l = getle(rec + f->so, f->sl);
@@ -241,7 +241,7 @@ struct FHeap {
                 if (l > f->fileSize()) {
                     fail("huge heap object is larger than the file");
                 }
-                out.resize(l);
+                out.resize(memsz(l));
                 f->read(a, out.data(), l);
             }
         });
@@ -294,7 +294,7 @@ Link decodeLink(const Bytes& raw, File* f) {
         l.cset = r.u1();
     }
     u64 nl = r.u(1 << (fl & 3));
-    l.name = r.str((size_t)nl);
+    l.name = r.str(memsz(nl));
     if (l.kind == 0) {
         l.addr = r.addr();
     } else if (l.kind == 1) {
@@ -359,15 +359,15 @@ struct LHeap {
         if (sz > std::max<u64>(f->fileSize(), f->base + f->eof)) {
             fail("local heap is larger than the file");
         }
-        data.resize(sz);
+        data.resize(memsz(sz));
         f->read(da, data.data(), sz);
     }
     std::string at(u64 off) const {
         if (off >= data.size()) {
             fail("local heap offset out of range");
         }
-        const char* s = (const char*)&data[off];
-        return std::string(s, strnlen(s, data.size() - off));
+        const char* s = (const char*)&data[memsz(off)];
+        return std::string(s, strnlen(s, data.size() - memsz(off)));
     }
 };
 
@@ -710,7 +710,7 @@ Attr decodeAttr(const Bytes& raw, File* f) {
         fail("attribute data is larger than its message");
     }
 
-    size_t need = (size_t)(np * es);
+    size_t need = memsz(np * es);
     a.data.assign(r.p, r.p + need);
     return a;
 }
@@ -794,7 +794,7 @@ static bool attrNamed(const Bytes& d, const std::string& name) {
     if (d.size() < 8) {
         return false;
     }
-    size_t ns = getle(&d[2], 2), off = d[0] == 3 ? 9 : 8;
+    size_t ns = (size_t)getle(&d[2], 2), off = d[0] == 3 ? 9 : 8;
     return ns && off + ns <= d.size() && name.size() + 1 == ns && !memcmp(&d[off], name.data(), name.size());
 }
 
@@ -827,7 +827,7 @@ static size_t attrPlace(Node& o, const std::string& name) {
             for (size_t i = 0; i < o.msgs.size(); i++) {
                 const Bytes& d = o.msgs[i].data;
                 if (o.msgs[i].type == M_ATTR && d.size() >= 8) {
-                    const size_t ns = (size_t)getle(&d[2], 2), off = d[0] == 3 ? 9 : 8;
+                    const size_t ns = memsz(getle(&d[2], 2)), off = d[0] == 3 ? 9 : 8;
                     if (ns && off + ns <= d.size()) {
                         o.aidx.insert(std::make_pair(std::string((const char*)&d[off], ns - 1), i));
                     }

@@ -189,7 +189,7 @@ JArrayP Doc::records(Ref r, const Head& h) {
     const bool columns = r.m == '{';
     a->make = [bj, h, v, rec, size, columns]() {
         const u64 n = h.count;
-        Bytes o((size_t)(n * size), 0);
+        Bytes o(memsz(n * size), 0);
         u64 s = h.data, tables = h.data + n * rec;
         for (size_t k = 0; k < v->size(); k++) {
             const Leaf& l = (*v)[k];
@@ -206,7 +206,7 @@ JArrayP Doc::records(Ref r, const Head& h) {
                     if (x >= l.words.size()) {
                         fail("BJData: a dictionary index out of range");
                     }
-                    putId(d + i * size, l.words[(size_t)x].second, l.words[(size_t)x].first, l.words[(size_t)x].second);
+                    putId(d + i * size, l.words[memsz(x)].second, l.words[memsz(x)].first, l.words[memsz(x)].second);
                 }
             } else if (l.m == 2) {
                 const u8* q = bj.p + tables;
@@ -221,7 +221,7 @@ JArrayP Doc::records(Ref r, const Head& h) {
                 }
                 tables = text + last;
             } else if (w && n) {
-                moveRun(p, step, d, size, n, (size_t)w);
+                moveRun(p, step, d, size, n, memsz(w));
             }
             s += columns ? n * w : w;
         }
@@ -330,7 +330,7 @@ JArrayP Doc::list(Ref r, const Head& h, int) {
             t->base = markType(m);
         }
         Bytes o;
-        const size_t w = seq ? (size_t)width(m) : 1;
+        const size_t w = seq ? memsz(width(m)) : 1;
         b.each(r, h, [&](const std::string&, u64, Ref c) -> u64 {
             u64 at = c.at, k = 0;
             if (seq) {
@@ -432,11 +432,11 @@ JArrayP Doc::enumeration(Ref keys, Ref values, const std::string& path, Fields& 
         }
         const u64 n = v->space.npoints();
         const Bytes raw = all(*v), x = converted(*v->type, raw.data(), *mkint(8, true), n);
-        Bytes o((size_t)(16 * n), 0);
+        Bytes o(memsz(16 * n), 0);
         for (u64 i = 0; i < n; i++) {
-            const u64 k = getle(&x[(size_t)(8 * i)], 8);
+            const u64 k = getle(&x[memsz(8 * i)], 8);
             if (k >= 1 && k <= ids.size()) {
-                memcpy(&o[(size_t)(16 * i)], ids[(size_t)k - 1].data(), 16);
+                memcpy(&o[memsz(16 * i)], ids[memsz(k) - 1].data(), 16);
             }
         }
         return grown(fromRows(textType(), v->space, o), m);
@@ -478,7 +478,7 @@ JArrayP Doc::enumeration(Ref keys, Ref values, const std::string& path, Fields& 
         ok = ok && !s.empty() && s.find('\0') == std::string::npos && !seen[s];
         seen[s] = true;
         Bytes e(t->size);
-        putle(e.data(), codes.empty() ? i + 1 : i < codes.size() ? codes[(size_t)i] : i + 1, (int)t->size);
+        putle(e.data(), codes.empty() ? i + 1 : i < codes.size() ? codes[memsz(i)] : i + 1, (int)t->size);
         t->fields.push_back(Field{s, 0, TypeP()});
         t->evals.push_back(e);
         return 0;
@@ -502,7 +502,7 @@ JArrayP Doc::enumeration(Ref keys, Ref values, const std::string& path, Fields& 
         for (size_t i = 0; i + 8 <= x.size(); i += 8) {
             const u64 k = getle(&x[i], 8);
             if (k >= 1 && k <= codes.size()) {
-                putle(&x[i], codes[(size_t)k - 1], 8);
+                putle(&x[i], codes[memsz(k) - 1], 8);
             }
         }
         return t->size == 8 ? x : converted(*mkint(8, true), x.data(), *t->base, n);
@@ -612,7 +612,7 @@ JArrayP Doc::chunks(const Coding& z, const std::vector<u64>& size, bool col, boo
         }
         /* an index that another program left behind unchanged: its last slot does not end the list */
         for (size_t i = 0; v.size() == tiles && i < 2; i++) {
-            u64 at = v[i ? (size_t)tiles - 1 : 0];
+            u64 at = v[i ? memsz(tiles) - 1 : 0];
             Ref e;
             if (!strchr("[{ZUiuIlmLMhdD", d.b.noops(at))) {
                 v.clear();
@@ -649,7 +649,7 @@ JArrayP Doc::chunks(const Coding& z, const std::vector<u64>& size, bool col, boo
         places();
         Doc d(ff);
         const u64 c = number(sc);
-        u64 at = pl->at[(size_t)c];
+        u64 at = pl->at[memsz(c)];
         Ref e;
         e.m = d.b.mark(at);
         e.at = at;
@@ -666,9 +666,9 @@ JArrayP Doc::chunks(const Coding& z, const std::vector<u64>& size, bool col, boo
         if (isNum(e.m)) {                           // one value for the whole tile
             d.b.need(e.at, width(e.m));
             const Bytes v = converted(*markType(e.m), d.b.p + e.at, cpx ? *ft->fields[0].type : ft->cls == T_ENUM ? *ft->base : *ft, 1);
-            t.assign((size_t)(n * fs), 0);
+            t.assign(memsz(n * fs), 0);
             for (u64 i = 0; i < n; i++) {
-                memcpy(&t[(size_t)(i * fs)], v.data(), es);
+                memcpy(&t[memsz(i * fs)], v.data(), es);
             }
         } else if (e.m == '[') {
             const Head g = d.b.head(e.at);
@@ -679,7 +679,7 @@ JArrayP Doc::chunks(const Coding& z, const std::vector<u64>& size, bool col, boo
             const u8* p = d.b.p + g.data;
             if (g.type == 'U' || g.type == 'B' || g.type == 'i') {
                 t = z.decode(p, g.count, n * fs);
-            } else if (g.count * width(g.type) == n * fs && (size_t)width(g.type) == es) {
+            } else if (g.count * width(g.type) == n * fs && memsz(width(g.type)) == es) {
                 t.assign(p, p + n * fs);            // stored as it is
             } else {
                 fail("chunk %llu is not data", (unsigned long long)c);
@@ -694,7 +694,7 @@ JArrayP Doc::chunks(const Coding& z, const std::vector<u64>& size, bool col, boo
             out.swap(t);
             return true;
         }
-        out.assign((size_t)(numel(cd) * fs), 0);
+        out.assign(memsz(numel(cd) * fs), 0);
         copyBox(t.data(), strides(ext, col), out.data(), strides(cd, false), ext, fs);
         return true;
     };
@@ -706,7 +706,7 @@ JArrayP Doc::chunks(const Coding& z, const std::vector<u64>& size, bool col, boo
         Doc d(ff);
         std::vector<u64> sc(r, 0);
         for (u64 k = 0; k < tiles; k++) {
-            u64 at = pl->at[(size_t)number(sc)];
+            u64 at = pl->at[memsz(number(sc))];
             Ref e;
             e.m = d.b.mark(at);
             e.at = at;
@@ -720,7 +720,7 @@ JArrayP Doc::chunks(const Coding& z, const std::vector<u64>& size, bool col, boo
                     const Head g = d.b.head(e.at);
                     q.addr = g.data;
                     q.size = g.count * width(g.type);
-                    q.mask = g.type == 'U' || g.type == 'B' || g.type == 'i' ? 0 : (size_t)width(g.type) == es ? 1 : 2;
+                    q.mask = g.type == 'U' || g.type == 'B' || g.type == 'i' ? 0 : memsz(width(g.type)) == es ? 1 : 2;
                 }
                 o[sc] = q;
             }
@@ -838,7 +838,7 @@ JArrayP Doc::annotated(Ref, const std::string& path, Fields& m, int depth) {
                         at = g.data;
                         len = g.count;
                     } else if (e.m == 'Z' && per) {
-                        t.resize(t.size() + (size_t)(cnt * es), 0);
+                        t.resize(t.size() + memsz(cnt * es), 0);
                         return;
                     } else {
                         fail("_ArrayZipData_ is not bytes");
@@ -974,9 +974,9 @@ JArrayP Doc::annotated(Ref, const std::string& path, Fields& m, int depth) {
             return fromRows(textType(), shapeOf(std::vector<u64>(), true), id);
         }
         const Bytes t = all(*a);
-        Bytes o((size_t)(rows * std::max<u64>(1, len)), 0);
+        Bytes o(memsz(rows * std::max<u64>(1, len)), 0);
         for (u64 i = 0; i < rows && len; i++) {
-            memcpy(&o[(size_t)(i * len)], &t[(size_t)(i * len)], (size_t)len);
+            memcpy(&o[memsz(i * len)], &t[memsz(i * len)], memsz(len));
         }
         return grown(fromRows(mkstr((size_t)std::max<u64>(1, len), false, 1, 1), shapeOf(d, one), o), m);
     }
@@ -1058,7 +1058,7 @@ JArrayP Doc::array(Ref r, const std::string& path, int depth) {
         if (width(h.type)) {
             b.need(h.data, 0);
             if (h.type == 'C' && h.dims.size() == 1 && h.count) {        // a text
-                return inFile(mkstr((size_t)h.count, false, 1, 1), std::vector<u64>(), true, false, h.data);
+                return inFile(mkstr(memsz(h.count), false, 1, 1), std::vector<u64>(), true, false, h.data);
             }
             return inFile(markType(h.type), h.dims, false, h.col, h.data);
         }
@@ -1210,7 +1210,7 @@ static void attributes(Doc& d, Ref info, const std::string& path, Node& n) {
         }
         if (c.m && strchr("iUIulmLMhdD", c.m)) {    // a plain number: what encodeAttr would make of it
             Bytes& t = num[c.m];
-            const size_t w = (size_t)width(c.m);
+            const size_t w = memsz(width(c.m));
             if (t.empty()) {
                 Wr tw;
                 encodeType(tw, *markType(c.m));
@@ -1478,7 +1478,7 @@ const u8* jdHeap(File* f, u64 at, u32 n, Bytes& own) {
         if (k >= j.heap.size()) {
             fail("text not found");
         }
-        own = j.heap[(size_t)k];
+        own = j.heap[memsz(k)];
         return own.data();
     }
     if (at > j.n || n > j.n - at) {
@@ -1556,7 +1556,7 @@ bool jdOpen(File* f) {
         j->p = f->map;
         j->n = f->mapsz;
     } else {
-        j->own.resize((size_t)j->n);
+        j->own.resize(memsz(j->n));
         f->read(0, j->own.data(), j->own.size());
         j->p = j->own.data();
     }

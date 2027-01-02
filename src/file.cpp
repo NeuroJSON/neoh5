@@ -242,7 +242,8 @@ u64 File::diskSize() {
     return (u64)st.st_size;
 }
 
-void File::read(u64 a, void* buf, size_t n) {
+void File::read(u64 a, void* buf, u64 size) {
+    const size_t n = memsz(size);
     if (n == 0) {
         return;                     // nothing to read (buf may be null)
     }
@@ -261,7 +262,7 @@ void File::read(u64 a, void* buf, size_t n) {
         std::lock_guard<std::mutex> lk(tmtx);
         if (!tail.empty() && abs + n > tailat) {
             if (abs >= tailat && n <= tail.size() && abs - tailat <= tail.size() - n) {
-                memcpy(buf, &tail[(size_t)(abs - tailat)], n);
+                memcpy(buf, &tail[memsz(abs - tailat)], n);
                 return;
             }
             flushTail();
@@ -297,7 +298,8 @@ void File::cover(u64 a, u64 n) {
     (void)n;
 #endif
 }
-const u8* File::view(u64 a, size_t n, Bytes& tmp) {
+const u8* File::view(u64 a, u64 size, Bytes& tmp) {
+    const size_t n = memsz(size);
     if (a == UNDEF) {
         fail("access to undefined address");
     }
@@ -345,7 +347,7 @@ void File::write(u64 a, const void* buf, size_t n, bool meta) {
                 flushTail();
                 tailat = abs;
             }
-            const size_t at = (size_t)(abs - tailat);
+            const size_t at = memsz(abs - tailat);
             if (tail.size() < at + n) {
                 tail.resize(at + n);
             }
@@ -395,7 +397,7 @@ u8* File::mapOut(u64 a, u64 n) {
     } else if (fallocate(fd, 0, (off_t)abs, (off_t)n)) {
         return nullptr;
     }
-    void* m = mmap(nullptr, (size_t)(abs + n - lo), PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)lo);
+    void* m = mmap(nullptr, memsz(abs + n - lo), PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)lo);
     return m == MAP_FAILED ? nullptr : (u8*)m + (abs - lo);
 #else
     (void)a;
@@ -409,7 +411,7 @@ void File::unmapOut(u8* p, u64 a, u64 n) {
     }
 #ifdef __linux__
     const u64 page = (u64)sysconf(_SC_PAGESIZE), head = (base + a) % page;
-    munmap(p - head, (size_t)(n + head));
+    munmap(p - head, memsz(n + head));
 #else
     (void)p;
     (void)a;
@@ -893,10 +895,11 @@ NodeKind Node::kind() {
 /* the most continuation blocks one object header may chain (real files use a few) */
 static const size_t kMaxContinuations = 65536;
 
-static void parseMsgs(Node& n, const u8* p, size_t len, std::vector<std::pair<u64, u64> >& todo) {
+static void parseMsgs(Node& n, const u8* p, u64 size, std::vector<std::pair<u64, u64> >& todo) {
+    const size_t len = memsz(size);
     Rd r(p, len, n.f->so, n.f->sl);
     int hs = n.ver == 1 ? 8 : 4 + ((n.oflags & 4) ? 2 : 0);
-    while (r.left() >= (size_t)hs) {
+    while (r.left() >= memsz(hs)) {
         Msg m;
         size_t sz;
         if (n.ver == 1) {
@@ -966,7 +969,7 @@ NodeP File::node(u64 addr) {
         pre += csz;
         Bytes t3;
         const u8* all = view(addr, pre + c0 + 4, t3);
-        if (lookup3(all, pre + c0) != getle(all + pre + c0, 4)) {
+        if (lookup3(all, memsz(pre + c0)) != getle(all + pre + c0, 4)) {
             fail("object header checksum mismatch at %llu", (unsigned long long)addr);
         }
         n->blocks.push_back(std::make_pair(addr + pre, c0));
@@ -1073,7 +1076,7 @@ void File::saveNode(Node& n) {
         }
         u64 cap = n.blocks[b].second;
         Wr w(so, sl);
-        w.b.reserve((size_t)cap);
+        w.b.reserve(memsz(cap));
         auto hdr = [&](u16 type, size_t sz, u8 fl, u16 co) {
             if (n.ver == 1) {
                 w.u2(type);
@@ -1091,7 +1094,7 @@ void File::saveNode(Node& n) {
         };
         while (i < msgs.size()) {
             size_t need = msz(msgs[i]);
-            size_t room = cap - w.size() - (i + 1 < msgs.size() ? contsz : 0);
+            size_t room = memsz(cap - w.size() - (i + 1 < msgs.size() ? contsz : 0));
             if (need > room && !(i + 1 == msgs.size() && need <= cap - w.size())) {
                 break;
             }
@@ -1128,8 +1131,8 @@ void File::saveNode(Node& n) {
             w.len(nl);
             nmsg++;
         }
-        size_t left = cap - w.size();
-        if (left >= (size_t)hs) {
+        size_t left = memsz(cap - w.size());
+        if (left >= memsz(hs)) {
             hdr(M_NIL, left - hs, 0, 0);
             w.zeros(left - hs);
             nmsg++;
@@ -1206,11 +1209,11 @@ static std::shared_ptr<GCol> loadCollection(File* f, u64 col) {
     if (sz > f->fileSize()) {
         fail("global heap collection is larger than the file");
     }
-    g->raw.resize(sz);
+    g->raw.resize(memsz(sz));
     f->read(col, g->raw.data(), sz);
-    Rd r(g->raw.data(), sz, f->so, sl);
+    Rd r(g->raw.data(), g->raw.size(), f->so, sl);
     r.skip(8 + sl);
-    while (r.left() >= (size_t)(8 + sl)) {
+    while (r.left() >= memsz(8 + sl)) {
         u32 i = r.u2();
         r.skip(6);
         u64 n = r.len();
@@ -1223,7 +1226,7 @@ static std::shared_ptr<GCol> loadCollection(File* f, u64 col) {
         if (i >= g->obj.size()) {
             g->obj.resize(i + 1);
         }
-        g->obj[i] = std::make_pair(r.pos(), (size_t)n);
+        g->obj[i] = std::make_pair(r.pos(), memsz(n));
         r.skip(std::min<u64>(r.left(), (n + 7) / 8 * 8));
     }
     return g;
@@ -1242,7 +1245,7 @@ void File::gref(u64 col, u32 idx, HeapRef& o) {
         if (col == gcol && !gbuf.empty()) {     // collection still being written
             Rd r(gbuf.data(), gused, so, sl);
             r.skip(8 + sl);
-            while (r.left() >= (size_t)(8 + sl)) {
+            while (r.left() >= memsz(8 + sl)) {
                 u32 i = r.u2();
                 r.skip(6);
                 u64 n = r.len();
@@ -1322,7 +1325,7 @@ static void gfinish(File& f) {
         return;
     }
     size_t left = f.gbuf.size() - f.gused;
-    if (left >= (size_t)(8 + f.sl)) {
+    if (left >= memsz(8 + f.sl)) {
         u8* p = &f.gbuf[f.gused];
         memset(p, 0, 8);
         putle(p + 8, left, f.sl);

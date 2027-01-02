@@ -672,7 +672,7 @@ herr_t H5Gget_info_by_idx(hid_t loc, const char* gname, H5_index_t it, H5_iter_o
     if (n >= v.size()) {
         fail("index out of range");
     }
-    ginfo(*walk(f, g, v[(size_t)n].name), gi);
+    ginfo(*walk(f, g, v[memsz(n)].name), gi);
     return 0;
     H5_END(-1)
 }
@@ -694,7 +694,7 @@ ssize_t H5Gget_objname_by_idx(hid_t loc, hsize_t idx, char* name, size_t size) {
     if (idx >= v.size()) {
         fail("index out of range");
     }
-    return putName(v[(size_t)idx].name, name, size);
+    return putName(v[memsz(idx)].name, name, size);
     H5_END(-1)
 }
 static H5G_obj_t gtype(File* f, const Link& l) {
@@ -724,7 +724,7 @@ H5G_obj_t H5Gget_objtype_by_idx(hid_t loc, hsize_t idx) {
     if (idx >= v.size()) {
         fail("index out of range");
     }
-    return gtype(f, v[(size_t)idx]);
+    return gtype(f, v[memsz(idx)]);
     H5_END(H5G_UNKNOWN)
 }
 herr_t H5Gget_objinfo(hid_t loc, const char* name, hbool_t follow, H5G_stat_t* st) {
@@ -1059,7 +1059,7 @@ herr_t H5Dvlen_reclaim(hid_t tid, hid_t sid, hid_t, void* buf) {
     H5_TRY
     TypeP t = typeOf(tid);
     eachSelected(space(sid), t->size, [&](u64 o, u64 n) {
-        reclaim(*t, (u8*)buf + o * t->size, (size_t)n);
+        reclaim(*t, (u8*)buf + o * t->size, memsz(n));
     });
     return 0;
     H5_END(-1)
@@ -1108,13 +1108,13 @@ herr_t H5Dvlen_get_buf_size(hid_t did, hid_t tid, hid_t sid, hsize_t* size) {
     m.cls = 2;
     m.dims.push_back(n);
     m.maxdims = m.dims;
-    Bytes b((size_t)(n * t->size), 0);
+    Bytes b(memsz(n * t->size), 0);
     d.read(*t, f, m, b.data());
     u64 tot = 0;
     for (u64 i = 0; i < n; i++) {
-        tot += vlenBytes(*t, &b[(size_t)(i * t->size)]);
+        tot += vlenBytes(*t, &b[memsz(i * t->size)]);
     }
-    reclaim(*t, b.data(), (size_t)n);
+    reclaim(*t, b.data(), memsz(n));
     *size = tot;
     return 0;
     H5_END(-1)
@@ -1172,14 +1172,13 @@ herr_t H5Drefresh(hid_t id) {
     return 0;
     H5_END(-1)
 }
-static std::vector<std::pair<std::vector<u64>, Chunk> > chunkList(Dataset& d) {
+static const std::map<std::vector<u64>, Chunk>& chunkList(Dataset& d) {
     if (d.st.cls != 2 || (d.node->jd && !d.node->jd->chunked)) {
         fail("dataset is not chunked");
     }
     d.loadChunks();
     d.syncChunks();
-    std::vector<std::pair<std::vector<u64>, Chunk> > v(d.chunks.begin(), d.chunks.end());
-    return v;
+    return d.chunks;
 }
 static bool inDocument(const Dataset& d) {
     return d.node->jd || d.node->f->jw;
@@ -1232,16 +1231,16 @@ herr_t H5Dget_num_chunks(hid_t did, hid_t, hsize_t* n) {
 herr_t H5Dget_chunk_info(hid_t did, hid_t, hsize_t idx, hsize_t* off, unsigned* mask, haddr_t* addr, hsize_t* size) {
     H5_TRY
     Dataset& d = *ent(did, NH5_DATASET)->ds;
-    std::vector<std::pair<std::vector<u64>, Chunk> > v = chunkList(d);
+    const std::map<std::vector<u64>, Chunk>& v = chunkList(d);
     if (idx >= v.size()) {
         fail("chunk index out of range");
     }
-    const std::pair<std::vector<u64>, Chunk>& c = v[(size_t)idx];
+    auto c = idx < v.size() / 2 ? std::next(v.begin(), (ptrdiff_t)idx) : std::prev(v.end(), (ptrdiff_t)(v.size() - idx));
     if (off)
-        for (size_t i = 0; i < c.first.size(); i++) {
-            off[i] = c.first[i] * d.st.cdims[i];
+        for (size_t i = 0; i < c->first.size(); i++) {
+            off[i] = c->first[i] * d.st.cdims[i];
         }
-    chunkFacts(d, c.second, mask, addr, size);
+    chunkFacts(d, c->second, mask, addr, size);
     return 0;
     H5_END(-1)
 }
@@ -1303,7 +1302,7 @@ herr_t H5Dread_chunk(hid_t did, hid_t, const hsize_t* off, uint32_t* filters, vo
         if (!d.filters.empty() || d.ftype->hasvlen() || !chunkPart(d, it->first, fs, ms)) {
             fail("the compressed chunks of a JData file are not stored as in HDF5");
         }
-        const size_t es = d.ftype->size, n = (size_t)d.chunkBytes();
+        const size_t es = d.ftype->size, n = memsz(d.chunkBytes());
         memset(buf, 0, n);
         for (size_t i = 0; d.fill.size() == es && i < n; i += es) {      // beyond the edges
             memcpy((u8*)buf + i, d.fill.data(), es);
@@ -1314,7 +1313,7 @@ herr_t H5Dread_chunk(hid_t did, hid_t, const hsize_t* off, uint32_t* filters, vo
         }
         return 0;
     }
-    e->file->read(it->second.addr, buf, (size_t)it->second.size);
+    e->file->read(it->second.addr, buf, memsz(it->second.size));
     if (filters) {
         *filters = it->second.mask;
     }
@@ -1604,7 +1603,7 @@ herr_t H5Sselect_elements(hid_t sid, H5S_seloper_t op, size_t n, const hsize_t* 
     Shape& s = space(sid);
     int r = std::max(1, s.rank());
     std::vector<u64> c(coord, coord + n * r);
-    for (size_t i = 0; i < n * (size_t)s.rank(); i++)
+    for (size_t i = 0; i < n * memsz(s.rank()); i++)
         if (c[i] >= s.dims[i % s.rank()]) {
             fail("point is outside the dataspace");
         }
@@ -1677,7 +1676,7 @@ herr_t H5Sget_select_hyper_blocklist(hid_t sid, hsize_t sb, hsize_t nb, hsize_t 
     size_t w = 2 * s.rank();
     for (hsize_t i = 0; i < nb && (sb + i) * w < b.size(); i++)
         for (size_t k = 0; k < w; k++) {
-            buf[i * w + k] = b[(size_t)((sb + i) * w + k)];
+            buf[i * w + k] = b[memsz((sb + i) * w + k)];
         }
     return 0;
     H5_END(-1)
@@ -1697,7 +1696,7 @@ herr_t H5Sget_select_elem_pointlist(hid_t sid, hsize_t sp, hsize_t np, hsize_t b
     size_t r = s.rank();
     for (hsize_t i = 0; i < np && (sp + i) * r < s.pts.size(); i++)
         for (size_t k = 0; k < r; k++) {
-            buf[i * r + k] = s.pts[(size_t)((sp + i) * r + k)];
+            buf[i * r + k] = s.pts[memsz((sp + i) * r + k)];
         }
     return 0;
     H5_END(-1)
@@ -1844,7 +1843,7 @@ static void placeBits(Type& t, u64 prec, u64 off, size_t size) {
     }
     t.prec = (u16)prec;
     t.bitoff = (u16)off;
-    t.size = std::max<size_t>(size, (size_t)(prec + off + 7) / 8);
+    t.size = std::max<size_t>(size, memsz(prec + off + 7) / 8);
 }
 
 static TypeP numberType(hid_t id, bool change) {
@@ -2319,7 +2318,7 @@ hid_t H5Tarray_create2(hid_t base, unsigned nd, const hsize_t dim[]) {
         t->adims.push_back(dim[i]);
         n *= dim[i];
     }
-    t->size = (size_t)(n * b->size);
+    t->size = memsz(n * b->size);
     return newType(t);
     H5_END(-1)
 }
@@ -2576,7 +2575,7 @@ static hid_t createAttr(hid_t loc, const char* oname, const char* name, hid_t ti
         a.type->nfile = f;
     }
     a.shape = extentOf(space(sid));
-    a.data.assign((size_t)(a.shape.npoints() * a.type->size), 0);
+    a.data.assign(memsz(a.shape.npoints() * a.type->size), 0);
     a.cset = 0;
     putAttr(*n, a);
     return newAttrId(*e, n, name, oname);
@@ -2623,7 +2622,7 @@ hid_t H5Aopen_by_idx(hid_t loc, const char* oname, H5_index_t it, H5_iter_order_
     if (n >= v.size()) {
         fail("attribute index out of range");
     }
-    return newAttrId(*e, o, v[(size_t)n].name, oname);
+    return newAttrId(*e, o, v[memsz(n)].name, oname);
     H5_END(-1)
 }
 hid_t H5Aopen_idx(hid_t loc, unsigned idx) {
@@ -2647,7 +2646,7 @@ herr_t H5Aread(hid_t id, hid_t tid, void* buf) {
     Conv c;
     c.f = e->file.get();
     c.srcfile = true;
-    c.run(*a.type, a.data.data(), *mt, (u8*)buf, (size_t)a.shape.npoints());
+    c.run(*a.type, a.data.data(), *mt, (u8*)buf, memsz(a.shape.npoints()));
     return 0;
     H5_END(-1)
 }
@@ -2663,7 +2662,7 @@ herr_t H5Awrite(hid_t id, hid_t tid, const void* buf) {
     c.f = e->file.get();
     c.dstfile = true;
     a.data.assign(a.data.size(), 0);
-    c.run(*mt, (const u8*)buf, *a.type, a.data.data(), (size_t)a.shape.npoints());
+    c.run(*mt, (const u8*)buf, *a.type, a.data.data(), memsz(a.shape.npoints()));
     if (mt->cls == T_STRING) {
         a.cset = mt->cset;
     }
@@ -2685,7 +2684,7 @@ ssize_t H5Aget_name_by_idx(hid_t loc, const char* oname, H5_index_t it, H5_iter_
     if (n >= v.size()) {
         fail("attribute index out of range");
     }
-    return putName(v[(size_t)n].name, name, size);
+    return putName(v[memsz(n)].name, name, size);
     H5_END(-1)
 }
 hid_t H5Aget_space(hid_t id) {
@@ -2744,7 +2743,7 @@ herr_t H5Aget_info_by_idx(hid_t loc, const char* oname, H5_index_t it, H5_iter_o
     if (n >= v.size()) {
         fail("attribute index out of range");
     }
-    ainfo(v[(size_t)n], ai);
+    ainfo(v[memsz(n)], ai);
     return 0;
     H5_END(-1)
 }
@@ -2776,8 +2775,8 @@ static herr_t aiter(hid_t loc, const char* oname, H5_index_t it, H5_iter_order_t
     herr_t r = 0;
     for (; i < v.size(); i++) {
         H5A_info_t ai;
-        ainfo(v[(size_t)i], &ai);
-        r = op(obj, v[(size_t)i].name.c_str(), &ai, data);
+        ainfo(v[memsz(i)], &ai);
+        r = op(obj, v[memsz(i)].name.c_str(), &ai, data);
         if (r) {
             i++;
             break;
@@ -2846,7 +2845,7 @@ herr_t H5Adelete_by_idx(hid_t loc, const char* oname, H5_index_t it, H5_iter_ord
     if (n >= v.size()) {
         fail("attribute index out of range");
     }
-    delAttr(*o, v[(size_t)n].name);
+    delAttr(*o, v[memsz(n)].name);
     return 0;
     H5_END(-1)
 }
@@ -2954,7 +2953,7 @@ herr_t H5Ldelete_by_idx(hid_t loc, const char* gname, H5_index_t it, H5_iter_ord
     if (n >= v.size()) {
         fail("index out of range");
     }
-    delLink(*g, v[(size_t)n].name);
+    delLink(*g, v[memsz(n)].name);
     return 0;
     H5_END(-1)
 }
@@ -3019,7 +3018,7 @@ herr_t H5Lget_info_by_idx(hid_t loc, const char* gname, H5_index_t it, H5_iter_o
     if (n >= v.size()) {
         fail("index out of range");
     }
-    linkinfo(v[(size_t)n], li);
+    linkinfo(v[memsz(n)], li);
     return 0;
     H5_END(-1)
 }
@@ -3032,7 +3031,7 @@ ssize_t H5Lget_name_by_idx(hid_t loc, const char* gname, H5_index_t it, H5_iter_
     if (n >= v.size()) {
         fail("index out of range");
     }
-    return putName(v[(size_t)n].name, name, size);
+    return putName(v[memsz(n)].name, name, size);
     H5_END(-1)
 }
 static void linkval(const Link& l, void* buf, size_t size) {
@@ -3076,7 +3075,7 @@ herr_t H5Lget_val_by_idx(hid_t loc, const char* gname, H5_index_t it, H5_iter_or
     if (n >= v.size()) {
         fail("index out of range");
     }
-    linkval(v[(size_t)n], buf, size);
+    linkval(v[memsz(n)], buf, size);
     return 0;
     H5_END(-1)
 }
@@ -3104,8 +3103,8 @@ static herr_t literate(hid_t gid, Node& g, H5_index_t it, H5_iter_order_t ord, h
     herr_t r = 0;
     for (; i < v.size(); i++) {
         H5L_info_t li;
-        linkinfo(v[(size_t)i], &li);
-        r = op(gid, v[(size_t)i].name.c_str(), &li, data);
+        linkinfo(v[memsz(i)], &li);
+        r = op(gid, v[memsz(i)].name.c_str(), &li, data);
         if (r) {
             i++;
             break;
@@ -3252,8 +3251,8 @@ hid_t H5Oopen_by_idx(hid_t loc, const char* gname, H5_index_t it, H5_iter_order_
     if (n >= v.size()) {
         fail("index out of range");
     }
-    std::string p = joinPath(joinPath(e->path, gname), v[(size_t)n].name);
-    return openNode(e->file, walk(f, g, v[(size_t)n].name), p);
+    std::string p = joinPath(joinPath(e->path, gname), v[memsz(n)].name);
+    return openNode(e->file, walk(f, g, v[memsz(n)].name), p);
     H5_END(-1)
 }
 herr_t H5Oclose(hid_t id) {
@@ -3315,7 +3314,7 @@ herr_t H5Oget_info_by_idx(hid_t loc, const char* gname, H5_index_t it, H5_iter_o
     if (n >= v.size()) {
         fail("index out of range");
     }
-    objinfo(f, *walk(f, g, v[(size_t)n].name), oi);
+    objinfo(f, *walk(f, g, v[memsz(n)].name), oi);
     return 0;
     H5_END(-1)
 }
@@ -3343,7 +3342,7 @@ static Attr copyAttr(File* sf, const Attr& a, File* df) {
         return b;
     }
     TypeP mt = memLayout(a.type);
-    size_t n = (size_t)a.shape.npoints();
+    size_t n = memsz(a.shape.npoints());
     Bytes tmp(n * mt->size, 0);
     Conv r;
     r.f = sf;
@@ -3440,7 +3439,7 @@ static NodeP copyNode(File* sf, NodeP src, File* df, unsigned flags, std::map<u6
                     d->loadChunks();
                     d->syncChunks();
                     for (auto c = d->chunks.begin(); c != d->chunks.end(); ++c) {
-                        Bytes b(c->second.size);
+                        Bytes b(memsz(c->second.size));
                         sf->read(c->second.addr, b.data(), b.size());
                         Chunk k;
                         k.addr = df->alloc(b.size());
@@ -3452,10 +3451,10 @@ static NodeP copyNode(File* sf, NodeP src, File* df, unsigned flags, std::map<u6
                     nd->idirty = true;
                 } else {
                     Shape all = extentOf(d->space);
-                    Bytes b((size_t)(d->space.npoints() * mt->size), 0);
+                    Bytes b(memsz(d->space.npoints() * mt->size), 0);
                     d->read(*mt, all, all, b.data());
                     nd->write(*mt, all, all, b.data());
-                    reclaim(*mt, b.data(), (size_t)d->space.npoints());
+                    reclaim(*mt, b.data(), memsz(d->space.npoints()));
                 }
             }
             out = dn;
@@ -4719,7 +4718,7 @@ static NodeP derefNode(hid_t loc, H5R_type_t type, const void* ref, File*& f, En
         u64 col = getle((const u8*)ref, 8);
         u32 idx = (u32)getle((const u8*)ref + 8, 4);
         Bytes b = f->gget(col, idx);
-        if (b.size() < (size_t)f->so) {
+        if (b.size() < memsz(f->so)) {
             fail("invalid region reference");
         }
         addr = getle(b.data(), f->so);
@@ -5034,7 +5033,7 @@ static std::vector<RefEnt> refList(hid_t dsid) {
     }
     hid_t a = H5Aopen(dsid, "REFERENCE_LIST", H5P_DEFAULT);
     hid_t s = H5Aget_space(a);
-    v.resize((size_t)H5Sget_simple_extent_npoints(s));
+    v.resize(memsz(H5Sget_simple_extent_npoints(s)));
     hid_t t = refListType();
     H5Aread(a, t, v.data());
     H5Tclose(t);
