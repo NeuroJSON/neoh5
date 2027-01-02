@@ -1,6 +1,7 @@
 # NeoH5 - build the library, tools and tests
 #   make            static + shared library and tools
 #   make test       run the test-suite (needs python3 + h5py + numpy)
+#   make bench      speed, next to libhdf5
 #   make test-limits  random tests of builds with small limits, with and without mapped files
 CXX      ?= g++
 CC       ?= gcc
@@ -67,6 +68,19 @@ build/%.so.test: build/%.so
 	NEOH5_LIB=$< $(PYTHON) tests/test_jdwrite.py $(dir $<)work $(SEEDS)
 	NEOH5_LIB=$< $(PYTHON) tests/test_cache.py $(dir $<)work $(SEEDS)
 
+# milliseconds to write and read, and the size of each file, with libhdf5 and with this library (.h5 and .pmat)
+HDF5_CFLAGS ?= $(shell pkg-config --cflags hdf5-serial 2>/dev/null || pkg-config --cflags hdf5 2>/dev/null)
+HDF5_LIBS   ?= $(shell pkg-config --libs hdf5-serial 2>/dev/null || pkg-config --libs hdf5 2>/dev/null)
+REPEATS     ?= 5
+bench: lib/libneoh5.a
+	@mkdir -p build/bench
+	$(CC) -O2 -DUSE_HDF5 $(HDF5_CFLAGS) bench/bench_hdf5.c -o build/bench/hdf5 $(HDF5_LIBS) -lm
+	$(CC) -O2 -Iinclude -c bench/bench_hdf5.c -o build/bench/bench.o
+	$(CXX) build/bench/bench.o -o build/bench/neoh5 lib/libneoh5.a $(LDFLAGS) $(LIBS)
+	build/bench/hdf5 build/bench h5 $(REPEATS)
+	build/bench/neoh5 build/bench h5 $(REPEATS)
+	build/bench/neoh5 build/bench pmat $(REPEATS)
+
 clean:
 	rm -rf build lib bin
 
@@ -82,4 +96,4 @@ pretty:
 	    --add-brackets --convert-tabs --keep-one-line-statements --keep-one-line-blocks --lineend=linux \
 	    --preserve-date --suffix=none --formatted $(PRETTYSRC)
 
-.PHONY: all test test-limits clean pretty
+.PHONY: all test test-limits bench clean pretty

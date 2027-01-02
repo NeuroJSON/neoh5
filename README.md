@@ -1,8 +1,9 @@
 # NeoH5
 
 A compact, independent implementation of the HDF5 file format in C++11. It reads and writes
-HDF5 files without the HDF5 library, and reads JData files (`.pmat`) with the same calls. All of it is one library of about 25,000 lines without
-dependencies.
+HDF5 files without the HDF5 library, and JData files (`.pmat`) with the same calls. All of it is
+one library of about 28,000 lines without dependencies. Most operations are 2 to 50 times faster
+than with libhdf5: see [docs/speed.md](docs/speed.md).
 
 - **Native C API**: `include/neoh5.h`
 - **HDF5-compatible C API** (HDF5 1.10 level): `include/neoh5_hdf5.h`. The functions are exported
@@ -26,8 +27,10 @@ dependencies.
   128-bit floats, strings, bit fields, opaque data, records, enumerations, arrays,
   variable-length data, object and region references, and the complex numbers of HDF5 2.0;
   committed types.
-- **JData files** in binary form (BJData, `.pmat`), reading only: groups, arrays in every layout,
-  records, enumerations, attributes and links; compressed with zlib, gzip or zstd.
+- **JData files** in binary form (BJData): a file whose name ends in `.pmat` is created as one, and
+  every call reads and changes it like an HDF5 file. Groups, arrays in every layout, records,
+  enumerations, strings, attributes and links; compressed with zstd, which makes smaller files.
+  Objects can be copied between the two formats.
   [docs/pmat.md](docs/pmat.md) describes how the two formats correspond.
 - **Attributes** of any size, **links** (hard, soft and external), comments, and shared message
   tables (reading).
@@ -39,8 +42,9 @@ dependencies.
 - Groups that store their links compressed (a filter set on the group itself, which is rare) cannot
   be read; opening a link in one is an error.
 - 128-bit and 80-bit floats are read as `double`, the precision they are converted through.
-- JData files cannot be created or changed yet, and those in JSON text or compressed with lz4 or
-  lzma cannot be read.
+- JData files cannot hold virtual datasets, references, and opaque or named types
+  ([all limits](docs/pmat.md#8-limits)). Those in JSON text or compressed with lz4 or lzma cannot
+  be read.
 - No parallel (MPI) I/O and no SWMR mode, and files are not locked: other programs must not
   write a file at the same time.
 - Calls are not thread-safe: use the library from one thread at a time. It uses threads itself.
@@ -74,11 +78,13 @@ default is a record with the members `r` and `i`, which all versions of HDF5 rea
 ```
 make            # static and shared library, and the nh5ls tool
 make test       # the test suite (needs python3, h5py, numpy and libhdf5)
+make test-limits  # random tests of the paths for large arrays
+make bench      # speed, next to libhdf5
 ```
 
 A program that already has a zlib-stream codec can compile `src/*.cpp` with
 `-DNEOH5_EXTERNAL_DEFLATE` and supply `neoh5_inflate_hook` and `neoh5_deflate_hook`
-(see `src/dataset.cpp`); `src/jdai` is then not needed, and JData files are not read.
+(see `src/dataset.cpp`); `src/jdai` is then not needed, and JData files are not supported.
 
 ## License
 
