@@ -10,3 +10,4 @@ __pycache__/
 # coverage
 *.gcda
 *.gcno
+bindings/wasm/dist/

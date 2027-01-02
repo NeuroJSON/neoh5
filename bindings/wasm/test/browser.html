@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<!--
+The main checks of NeoH5 in a browser. node serve.js serves it.
+Copyright (C) 2026 Qianqian Fang <q.fang at neu.edu>
+SPDX-License-Identifier: BSD-3-Clause OR GPL-3.0-or-later
+-->
+<html lang="en">
+<head><meta charset="utf-8"><title>NeoH5 in the browser</title></head>
+<body>
+<h1>NeoH5 in the browser</h1>
+<pre id="out">running</pre>
+<script src="../dist/neoh5.js"></script>
+<script src="../dist/neoh5-mt.js"></script>
+<script src="../dist/neoh5-api.js"></script>
+<script>
+(async () => {
+    const lines = [], say = (s) => lines.push(s);
+    let bad = 0;
+    const ok = (what, good) => { say((good ? 'ok      ' : 'FAILED  ') + what); bad += !good; };
+    try {
+        for (const threads of crossOriginIsolated ? [false, true] : [false]) {
+            const h5 = await neoh5.init({ threads }), how = threads ? 'threads: ' : 'one thread: ';
+            const v = new Float64Array(1 << 21).map((_, i) => i % 1000);
+            for (const name of ['a.h5', 'a.pmat']) {
+                const f = h5.create(name), t = performance.now();
+                for (let i = 0; i < 4; i++) f.create('g/x' + i, v, { chunks: [1 << 17], compression: 'gzip', shuffle: true }).setAttr('unit', 'mm');
+                const b = f.bytes(), t1 = performance.now();
+                f.close();
+                const r = h5.open(b);
+                let good = true;
+                for (let i = 0; i < 4; i++) good = good && r.get('g/x' + i).read().data.every((y, k) => y === v[k]);
+                ok(how + name + ': written in ' + Math.round(t1 - t) + ' ms, read in ' + Math.round(performance.now() - t1) + ' ms', good && r.get('g/x1').attrs.unit === 'mm');
+                r.close();
+                const p = await h5.openRemote(new File([b], name)), d = await p.get('g/x2');
+                ok(how + name + ', a File: ' + p.stats.bytes + ' of ' + b.length + ' bytes before', (await d.read([[5, 8]])).data[2] === 7 && (await d.attrs()).unit === 'mm');
+                await p.close();
+            }
+            let path = true;
+            try { h5.open('/a.h5'); path = false; } catch (e) { path = /Node/.test(e.message); }
+            ok(how + 'a path is refused', path);
+            // any file that is served will do to see what a URL of something else gives
+            let other = false;
+            try { await h5.openRemote('../dist/neoh5.wasm'); } catch (e) { other = e.name === 'NeoH5Error'; }
+            ok(how + 'a URL of another kind of file is refused', other);
+            if (location.hash) {
+                const u = await h5.openRemote(location.hash.slice(1)), k = await u.keys();
+                ok(how + 'a URL: ' + k.length + ' members, ' + u.stats.bytes + ' bytes in ' + u.stats.requests + ' requests', k.length > 0);
+                await u.close();
+            }
+        }
+    } catch (e) {
+        ok(String(e && e.stack || e), false);
+    }
+    document.getElementById('out').textContent = lines.join('\n') + '\n' + (bad ? bad + ' wrong' : 'all good');
+    document.title = bad ? 'wrong' : 'all good';
+    fetch('/result', { method: 'POST', body: document.getElementById('out').textContent });
+})();
+</script>
+</body>
+</html>

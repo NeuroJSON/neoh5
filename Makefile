@@ -2,6 +2,8 @@
 #   make            static + shared library and tools
 #   make test       run the test-suite (needs python3 + h5py + numpy)
 #   make bench      speed, next to libhdf5
+#   make wasm       WebAssembly and its JavaScript interface, in bindings/wasm/dist (needs Emscripten)
+#   make test-wasm  tests of it (needs Node.js, and python3 + h5py + numpy)
 #   make test-limits  random tests of builds with small limits, with and without mapped files
 CXX      ?= g++
 CC       ?= gcc
@@ -68,6 +70,11 @@ build/%.so.test: build/%.so
 	NEOH5_LIB=$< $(PYTHON) tests/test_jdwrite.py $(dir $<)work $(SEEDS)
 	NEOH5_LIB=$< $(PYTHON) tests/test_cache.py $(dir $<)work $(SEEDS)
 
+wasm:
+	sh bindings/wasm/build.sh
+test-wasm:
+	$(PYTHON) bindings/wasm/test/test.py
+
 # milliseconds to write and read, and the size of each file, with libhdf5 and with this library (.h5 and .pmat)
 HDF5_CFLAGS ?= $(shell pkg-config --cflags hdf5-serial 2>/dev/null || pkg-config --cflags hdf5 2>/dev/null)
 HDF5_LIBS   ?= $(shell pkg-config --libs hdf5-serial 2>/dev/null || pkg-config --libs hdf5 2>/dev/null)
@@ -82,7 +89,7 @@ bench: lib/libneoh5.a
 	build/bench/neoh5 build/bench pmat $(REPEATS)
 
 clean:
-	rm -rf build lib bin
+	rm -rf build lib bin bindings/wasm/dist
 
 # source formatting; src/jdai is left as tools/import_jdai.py wrote it
 ASTYLE    ?= astyle
@@ -96,4 +103,4 @@ pretty:
 	    --add-brackets --convert-tabs --keep-one-line-statements --keep-one-line-blocks --lineend=linux \
 	    --preserve-date --suffix=none --formatted $(PRETTYSRC)
 
-.PHONY: all test test-limits bench clean pretty
+.PHONY: all test test-limits wasm test-wasm bench clean pretty

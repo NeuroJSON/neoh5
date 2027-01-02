@@ -1,6 +1,6 @@
 ![NeoH5](https://neurojson.org/wiki/upload/neurojson_banner_long.png)
 
-# NeoH5: a fast, compact C++11 library and Python module for HDF5 files and JData .pmat files
+# NeoH5: a fast, compact library for HDF5 files and JData .pmat files in C++, C, Python and JavaScript
 
 - **Copyright:** (C) 2026 Qianqian Fang \<q.fang at neu.edu\>
 - **License:** BSD 3-Clause License or GNU General Public License version 3 or later, at your
@@ -18,6 +18,7 @@
 - [Installation](#installation)
 - [Using NeoH5 in Python](#using-neoh5-in-python)
 - [Using NeoH5 in C and C++](#using-neoh5-in-c-and-c)
+- [Using NeoH5 in JavaScript (WebAssembly)](#using-neoh5-in-javascript-webassembly)
 - [Moving a program from libhdf5](#moving-a-program-from-libhdf5)
 - [Working with .pmat files](#working-with-pmat-files)
 - [The nh5ls command line tool](#the-nh5ls-command-line-tool)
@@ -49,6 +50,7 @@ Choose the interface that suits you:
 |---|---|
 | [Python module](#using-neoh5-in-python) | numpy arrays in and out |
 | [Native C API](#using-neoh5-in-c-and-c), `neoh5.h` | new C and C++ programs, and bindings for other languages |
+| [JavaScript](#using-neoh5-in-javascript-webassembly) | web pages and Node.js |
 | [HDF5-compatible C API](#moving-a-program-from-libhdf5), `neoh5_hdf5.h` | programs that already use `hdf5.h` |
 
 ## Installation
@@ -195,6 +197,32 @@ Two settings affect speed:
 - `nh5_set_cache(bytes)` sets how much memory each open file may use for decoded chunks (64 MiB at first).
   Raise it if you read rows or columns across many large chunks.
 
+## Using NeoH5 in JavaScript (WebAssembly)
+
+NeoH5 also runs in web pages and in Node.js. Build it with [Emscripten](https://emscripten.org), or with Docker:
+
+```shell
+make wasm                            # or: sh bindings/wasm/build.sh docker
+```
+
+A page can then open a file from a web server, and download only the parts it needs:
+
+```html
+<script src="neoh5.js"></script>
+<script src="neoh5-api.js"></script>
+<script>
+(async () => {
+  const h5 = await neoh5.init();
+  const f = await h5.openRemote('scan.h5');            // a URL, or a File that the user chose
+  const image = await f.get('subject/image');
+  const slice = await image.read([null, null, 5]);     // { data: Float64Array, shape: [200, 300] }
+})();
+</script>
+```
+
+It can also make and change files, with threads where the page allows them.
+[bindings/wasm/README.md](bindings/wasm/README.md) describes the interface.
+
 ## Moving a program from libhdf5
 
 Include `neoh5_hdf5.h` in place of `hdf5.h`, and link NeoH5 in place of libhdf5. The functions, types and
@@ -321,6 +349,7 @@ To get small files and fast access:
 | `make` | builds the library and `nh5ls` |
 | `make test` | runs the test suite (needs Python 3 with numpy and h5py, and libhdf5 to compare with) |
 | `make test-limits` | runs random tests of the code for very large arrays |
+| `make wasm`, `make test-wasm` | build and test the [WebAssembly version](bindings/wasm/README.md) |
 | `make bench` | compares the speed with libhdf5 |
 | `make clean` | removes what was built |
 
@@ -334,7 +363,7 @@ Two options make the library smaller; add them to `CXXFLAGS`:
   `neoh5_deflate_hook` (see `src/dataset.cpp`). `src/jdai` is then not needed, and `.pmat` files are left out.
 
 Every change is built and tested on Linux (GCC, Clang, and with address and undefined-behavior checks),
-macOS and Windows (MinGW-w64).
+macOS and Windows (MinGW-w64), and as WebAssembly in Node.js and Chrome.
 
 ## Contribution and Feedback
 

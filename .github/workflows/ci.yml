@@ -61,6 +61,26 @@ jobs:
       - name: Test with small limits
         run: make -j4 test-limits
 
+  wasm:
+    name: WebAssembly (Node.js and Chrome)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build
+        run: sh bindings/wasm/build.sh docker
+      - name: Install h5py and numpy
+        run: |
+          python3 -m venv "$HOME/py"
+          "$HOME/py/bin/pip" install numpy h5py
+          echo "$HOME/py/bin" >> "$GITHUB_PATH"
+      - name: Test with Node.js, next to h5py
+        run: make test-wasm
+      - name: Test in Chrome
+        run: |
+          python3 tests/gen_corpus.py "$RUNNER_TEMP/corpus"
+          node bindings/wasm/test/serve.js 0 google-chrome "$RUNNER_TEMP/corpus/v18.h5"
+
   macos:
     name: macOS
     runs-on: macos-latest
