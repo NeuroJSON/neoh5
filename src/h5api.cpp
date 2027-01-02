@@ -963,6 +963,7 @@ herr_t H5Dget_space_status(hid_t did, H5D_space_status_t* st) {
         *st = d.st.addr == UNDEF ? H5D_SPACE_STATUS_NOT_ALLOCATED : H5D_SPACE_STATUS_ALLOCATED;
     } else {
         d.loadChunks();
+        d.syncChunks();
         u64 total = 1;
         for (int i = 0; i < d.space.rank(); i++) {
             total *= (d.space.dims[i] + d.st.cdims[i] - 1) / d.st.cdims[i];
@@ -1176,6 +1177,7 @@ static std::vector<std::pair<std::vector<u64>, Chunk> > chunkList(Dataset& d) {
         fail("dataset is not chunked");
     }
     d.loadChunks();
+    d.syncChunks();
     std::vector<std::pair<std::vector<u64>, Chunk> > v(d.chunks.begin(), d.chunks.end());
     return v;
 }
@@ -1294,8 +1296,12 @@ herr_t H5Dwrite_chunk(hid_t did, hid_t, uint32_t filters, const hsize_t* off, si
     if (it != d.chunks.end() && it->second.size >= n && d.st.idx != 1) {
         c = it->second;
     } else {
+        if (it != d.chunks.end() && it->second.addr != UNDEF) {
+            e->file->release(it->second.addr, it->second.size);
+        }
         c.addr = e->file->alloc(n);
     }
+    d.dropChunk(sc);
     c.size = n;
     c.mask = filters;
     e->file->write(c.addr, buf, n);
@@ -3372,6 +3378,7 @@ static NodeP copyNode(File* sf, NodeP src, File* df, unsigned flags, std::map<u6
             if (d->space.npoints() && d->st.cls != 3) {      // a virtual dataset stays one
                 if (raw && d->st.cls == 2 && !ft->hasvlen()) {      // raw chunk copy
                     d->loadChunks();
+                    d->syncChunks();
                     for (auto c = d->chunks.begin(); c != d->chunks.end(); ++c) {
                         Bytes b(c->second.size);
                         sf->read(c->second.addr, b.data(), b.size());

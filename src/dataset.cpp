@@ -26,7 +26,7 @@ static int nthreads() {
     if (g_nthreads > 0) {
         return g_nthreads;
     }
-    unsigned n = std::thread::hardware_concurrency();
+    static const unsigned n = std::thread::hardware_concurrency();      // a system call
     return n ? (int)std::min(n, 16u) : 4;
 }
 
@@ -634,7 +634,8 @@ static void scaledFromIndex(u64 idx, const std::vector<u64>& grid, std::vector<u
     }
 }
 
-static void btree1Walk(File* f, u64 a, int rank, std::map<std::vector<u64>, Chunk>& out, const std::vector<u64>& cd, int depth = 0) {
+static void btree1Walk(File* f, u64 a, int rank, std::map<std::vector<u64>, Chunk>& out, const std::vector<u64>& cd,
+                       std::vector<u64>& nodes, int depth = 0) {
     if (a == UNDEF || depth > 64) {
         return;
     }
@@ -649,6 +650,7 @@ static void btree1Walk(File* f, u64 a, int rank, std::map<std::vector<u64>, Chun
     size_t sz = 8 + 2 * f->so + n * (ks + f->so) + ks;
     Bytes t2;
     const u8* q = f->view(a, sz, t2);
+    nodes.push_back(a);
     Rd r = f->rd(q + 8 + 2 * f->so, sz - 8 - 2 * f->so);
     for (u16 i = 0; i < n; i++) {
         Chunk c;
@@ -663,7 +665,7 @@ static void btree1Walk(File* f, u64 a, int rank, std::map<std::vector<u64>, Chun
         if (lvl == 0) {
             out[sc] = c;
         } else {
-            btree1Walk(f, c.addr, rank, out, cd, depth + 1);
+            btree1Walk(f, c.addr, rank, out, cd, nodes, depth + 1);
         }
     }
 }
@@ -715,7 +717,7 @@ void Dataset::loadChunks() {
     const size_t least = f->so + (filt ? 5 : 0);       // an array element: address, and size and mask
     switch (st.idx) {
         case 0:
-            btree1Walk(f, st.addr, r, chunks, st.cdims);
+            btree1Walk(f, st.addr, r, chunks, st.cdims, treenodes);
             break;
         case 1: {
             Chunk c;
@@ -977,7 +979,8 @@ void Dataset::loadChunks() {
 }
 
 /* ---------------------------------------------------------------- B-tree v1 writer */
-static u64 writeChunkTree(File* f, const std::map<std::vector<u64>, Chunk>& ch, const std::vector<u64>& cd, u32 esize) {
+/* nodes: the blocks of the tree that this one replaces, and then those of this one */
+static u64 writeChunkTree(File* f, const std::map<std::vector<u64>, Chunk>& ch, const std::vector<u64>& cd, u32 esize, std::vector<u64>& nodes) {
     if (ch.empty()) {
         return UNDEF;
     }
@@ -1001,11 +1004,15 @@ static u64 writeChunkTree(File* f, const std::map<std::vector<u64>, Chunk>& ch, 
         rkey[d]++;
     }
     int lvl = 0;
+    size_t used = 0;
     for (;;) {
         size_t nn = (level.size() + K2 - 1) / K2;
         std::vector<u64> addrs(nn);
         for (size_t i = 0; i < nn; i++) {
-            addrs[i] = f->alloc(nodesz);
+            if (used == nodes.size()) {
+                nodes.push_back(f->alloc(nodesz));
+            }
+            addrs[i] = nodes[used++];
         }
         std::vector<Ent> up;
         for (size_t i = 0; i < nn; i++) {
@@ -1035,7 +1042,7 @@ static u64 writeChunkTree(File* f, const std::map<std::vector<u64>, Chunk>& ch, 
                 key(rkey, 0, 0, true);
             }
             w.zeros(nodesz - w.size());
-            f->write(addrs[i], w.b.data(), w.size());
+            f->write(addrs[i], w.b.data(), w.size(), true);
             Ent u = {level[b].key, 0, 0, addrs[i]};
             up.push_back(u);
         }
@@ -1121,6 +1128,188 @@ struct MemMap {
 struct Piece {
     u64 coff, ord, n;
 };
+
+/* a range of the file to copy into from several threads (p is null: write calls do as well) */
+static const u64 MAP_BYTES = 8u << 20;
+struct OutMap {
+    File* f;
+    u64 a, n;
+    u8* p;
+    OutMap(File* f_, u64 a_, u64 n_, bool want) : f(f_), a(a_), n(n_), p(want && n_ >= MAP_BYTES && nthreads() > 1 ? f_->mapOut(a_, n_) : nullptr) {}
+    OutMap(const OutMap&) = delete;
+    OutMap& operator=(const OutMap&) = delete;
+    ~OutMap() {
+        if (p) {
+            f->unmapOut(p, a, n);
+        }
+    }
+};
+
+/* ---- decoded chunks in memory ----
+ * A chunk that is used in part stays decoded, and its changes stay in memory until the file is
+ * flushed, the chunk is asked for as it is stored, or there are too many of them. */
+u64 g_cachebytes = 64u << 20;
+
+std::shared_ptr<Cached> Dataset::cached(const std::vector<u64>& sc) {
+    std::lock_guard<std::mutex> lk(mtx);
+    auto it = cache.find(sc);
+    if (it == cache.end()) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> l2(node->f->cmtx);
+    it->second->used = ++node->f->tick;
+    return it->second;
+}
+
+void Dataset::keep(const std::vector<u64>& sc, const std::shared_ptr<Cached>& c) {
+    std::lock_guard<std::mutex> lk(mtx);
+    std::shared_ptr<Cached>& e = cache[sc];
+    std::lock_guard<std::mutex> l2(node->f->cmtx);
+    node->f->cachesz += c->data.size() - (e ? e->data.size() : 0);
+    c->used = ++node->f->tick;
+    e = c;
+}
+
+void Dataset::dropChunk(const std::vector<u64>& sc) {
+    std::lock_guard<std::mutex> lk(mtx);
+    auto it = cache.find(sc);
+    if (it != cache.end()) {
+        std::lock_guard<std::mutex> l2(node->f->cmtx);
+        node->f->cachesz -= it->second->data.size();
+        cache.erase(it);
+    }
+}
+
+/* a chunk goes through the filters and to its place in the file, or to a new one. raw is used up.
+ * m guards the chunk table and the file's free space: several threads may store chunks at once */
+void Dataset::storeChunk(const std::vector<u64>& sc, Bytes& raw, std::mutex& m) {
+    File* f = node->f;
+    u32 mask = 0;
+    if (!filters.empty()) {
+        applyFilters(filters, raw, mask, ftype->size);
+    }
+    Chunk c;
+    {
+        std::lock_guard<std::mutex> lk(m);
+        auto it = chunks.find(sc);
+        const bool exists = it != chunks.end() && it->second.addr != UNDEF;
+        const Chunk old = exists ? it->second : Chunk();
+        c = old;
+        if (exists && raw.size() <= old.size) {
+            c.size = filters.empty() ? old.size : raw.size();
+        } else {
+            if (st.idx == 2) {
+                fail("implicit chunk index: chunk missing");
+            }
+            if (exists) {
+                f->release(old.addr, old.size);
+            }
+            c.addr = f->alloc(raw.size());
+            c.size = raw.size();
+        }
+        c.mask = mask;
+        idirty |= c.addr != old.addr || c.size != old.size || mask != old.mask || !exists;
+        chunks[sc] = c;
+    }
+    f->write(c.addr, raw.data(), raw.size());
+}
+
+void Dataset::storeChunks(std::vector<std::pair<std::vector<u64>, std::shared_ptr<Cached> > >& v) {
+    std::mutex m;
+    if (filters.empty() && v.size() > 1 && st.idx != 2) {
+        // new chunks that are stored as they are: side by side, copied from several threads
+        const u64 size = v[0].second->data.size(), step = (size + 7) / 8 * 8;
+        std::vector<size_t> add;
+        for (size_t i = 0; i < v.size(); i++) {
+            if (!chunks.count(v[i].first)) {
+                add.push_back(i);
+            }
+        }
+        if (add.size() * step >= MAP_BYTES) {
+            const u64 at = node->f->alloc(add.size() * step);
+            OutMap out(node->f, at, add.size() * step, true);
+            for (size_t i = 0; i < add.size(); i++) {
+                Chunk c;
+                c.addr = at + i * step;
+                c.size = size;
+                chunks[v[add[i]].first] = c;
+            }
+            idirty = true;
+            if (out.p) {
+                pfor(add.size(), nthreads(), [&](size_t i) {
+                    memcpy(out.p + i * step, v[add[i]].second->data.data(), (size_t)size);
+                    v[add[i]].second->dirty = false;
+                });
+            }
+        }
+    }
+    const bool many = !filters.empty() && v.size() > 1;
+    pfor(v.size(), many ? std::min<int>(nthreads(), (int)v.size()) : 1, [&](size_t i) {
+        if (filters.empty() && v[i].second->dirty) {
+            storeChunk(v[i].first, v[i].second->data, m);       // its bytes are only read
+        } else if (v[i].second->dirty) {
+            Bytes raw(v[i].second->data);
+            storeChunk(v[i].first, raw, m);
+        }
+        v[i].second->dirty = false;
+    });
+}
+
+void Dataset::syncChunks() {
+    std::vector<std::pair<std::vector<u64>, std::shared_ptr<Cached> > > v;
+    for (auto it = cache.begin(); it != cache.end(); ++it) {
+        if (it->second->dirty) {
+            v.push_back(*it);
+        }
+    }
+    if (!v.empty()) {
+        storeChunks(v);
+    }
+}
+
+/* Too much in memory: the chunks that were not used for longest go, down to half of the limit, so
+ * that the changed ones among them are compressed side by side. */
+void File::trimCache() {
+    if (cachesz <= g_cachebytes) {
+        return;
+    }
+    std::vector<std::pair<u64, u64> > all;      // last use, size
+    for (auto d = dsets.begin(); d != dsets.end(); ++d) {
+        for (auto it = d->second->cache.begin(); it != d->second->cache.end(); ++it) {
+            all.push_back(std::make_pair(it->second->used, (u64)it->second->data.size()));
+        }
+    }
+    std::sort(all.begin(), all.end());
+    u64 left = cachesz, before = 0;
+    for (size_t i = 0; i < all.size() && left > g_cachebytes / 2; i++) {
+        left -= all[i].second;
+        before = all[i].first;
+    }
+    for (auto d = dsets.begin(); d != dsets.end(); ++d) {
+        Dataset& ds = *d->second;
+        std::vector<std::pair<std::vector<u64>, std::shared_ptr<Cached> > > v;
+        for (auto it = ds.cache.begin(); it != ds.cache.end(); ++it) {
+            if (it->second->used <= before && it->second->dirty) {
+                v.push_back(*it);
+            }
+        }
+        if (!v.empty()) {
+            ds.storeChunks(v);
+        }
+        for (auto it = ds.cache.begin(); it != ds.cache.end();) {
+            if (it->second->used <= before) {
+                cachesz -= it->second->data.size();
+                if (it->second.use_count() == 1 && bufs.size() < 64) {
+                    bufs.push_back(Bytes());
+                    bufs.back().swap(it->second->data);
+                }
+                ds.cache.erase(it++);
+            } else {
+                ++it;
+            }
+        }
+    }
+}
 
 void Dataset::read(const Type& mt, const Shape& fsel, const Shape& msel, void* vbuf) {
     u8* buf = (u8*)vbuf;
@@ -1231,14 +1420,15 @@ void Dataset::read(const Type& mt, const Shape& fsel, const Shape& msel, void* v
             });
         }
         // split big segments for parallel copies
-        const u64 SPLIT = (8u << 20) / (fs ? fs : 1) + 1;
+        const u64 SPLIT = ft.hasvlen() ? 8192 : (2u << 20) / (fs ? fs : 1) + 1;
         std::vector<Piece> work;
         for (size_t i = 0; i < segs.size(); i++) {
             for (u64 o = 0; o < segs[i].n; o += SPLIT) {
                 work.push_back(Piece{segs[i].coff + o, segs[i].ord + o, std::min(SPLIT, segs[i].n - o)});
             }
         }
-        int nth = (n * fs >= (8u << 20) && !ft.hasvlen()) ? nthreads() : 1;
+        const bool texts = ft.hasvlen() && n >= 20000;       // each thread has its place in the heap
+        int nth = (n * fs >= (8u << 20) && !ft.hasvlen()) || texts ? nthreads() : 1;
         if (!hasdata) {
             fillsrc(SPLIT);
         } else if (st.cls != 0 && n * fs >= (1u << 20) && !segs.empty()) {
@@ -1266,13 +1456,24 @@ void Dataset::read(const Type& mt, const Shape& fsel, const Shape& msel, void* v
         loadChunks();
     }
     u64 cbytes = chunkBytes();
-    std::vector<u64> grid(r);
-    for (int d = 0; d < r; d++) {
-        grid[d] = (space.dims[d] + st.cdims[d] - 1) / st.cdims[d];
-    }
-    auto getChunk = [&](const std::vector<u64>& sc, Bytes & tmp) -> const u8* {
+    // a chunk that this call does not read completely is kept, for the next call
+    const bool keeps = !filters.empty() && cbytes <= g_cachebytes / 2;
+    const bool some = !cache.empty();       // asked for here: other threads add to it below
+    auto getChunk = [&](const std::vector<u64>& sc, Bytes & tmp, bool all, std::shared_ptr<Cached>& hold) -> const u8* {
+        if (some && (hold = cached(sc))) {
+            return hold->data.data();
+        }
         if (jd) {
-            return jd->tile(sc, tmp) ? tmp.data() : nullptr;
+            if (!jd->tile(sc, tmp)) {
+                return nullptr;
+            }
+            if (!all && tmp.size() <= g_cachebytes / 2) {
+                hold = std::make_shared<Cached>();
+                hold->data.swap(tmp);
+                keep(sc, hold);
+                return hold->data.data();
+            }
+            return tmp.data();
         }
         auto it = chunks.find(sc);
         if (it == chunks.end() || it->second.addr == UNDEF) {
@@ -1287,6 +1488,12 @@ void Dataset::read(const Type& mt, const Shape& fsel, const Shape& msel, void* v
         const u8* p = f->view(c.addr, (size_t)c.size, raw);
         tmp.assign(p, p + c.size);
         unfilter(filters, mask, tmp, (size_t)cbytes);
+        if (!all && keeps) {
+            hold = std::make_shared<Cached>();
+            hold->data.swap(tmp);
+            keep(sc, hold);
+            return hold->data.data();
+        }
         return tmp.data();
     };
     std::vector<std::vector<u64> > tasks;
@@ -1342,7 +1549,13 @@ void Dataset::read(const Type& mt, const Shape& fsel, const Shape& msel, void* v
     pfor(tasks.size(), nth, [&](size_t ti) {
         const std::vector<u64>& sc = tasks[ti];
         Bytes tmp;
-        const u8* cdat = getChunk(sc, tmp);
+        bool all = isbox;           // every element that the chunk has
+        for (int d = 0; d < r && all; d++) {
+            const u64 lo = sc[d] * st.cdims[d];
+            all = bs[d] <= lo && bs[d] + bc[d] >= std::min(lo + st.cdims[d], space.dims[d]);
+        }
+        std::shared_ptr<Cached> hold;
+        const u8* cdat = getChunk(sc, tmp, all, hold);
         u64 cel = cbytes / fs;
         Bytes fb;
         if (!cdat) {
@@ -1399,7 +1612,7 @@ void Dataset::read(const Type& mt, const Shape& fsel, const Shape& msel, void* v
             }
         }
     });
-    (void)grid;
+    f->trimCache();
 }
 
 void Dataset::write(const Type& mt, const Shape& fsel, const Shape& msel, const void* vbuf) {
@@ -1491,6 +1704,19 @@ void Dataset::write(const Type& mt, const Shape& fsel, const Shape& msel, const 
         Bytes tmp;
         for (size_t i = 0; i < segs.size(); i++) {
             const Piece& p = segs[i];
+            {
+                OutMap out(f, st.addr + p.coff * fs, p.n * fs, st.cls == 1 && !ft.hasvlen());
+                if (out.p) {
+                    const u64 part = (2u << 20) / fs + 1;
+                    pfor((size_t)((p.n + part - 1) / part), nthreads(), [&](size_t t) {
+                        const u64 o = t * part;
+                        mm.each(p.ord + o, std::min(part, p.n - o), [&](u64 mo, u64 so, u64 k) {
+                            xfer(buf + mo * ms, out.p + (o + so) * fs, k);
+                        });
+                    });
+                    continue;
+                }
+            }
             if (st.cls == 1 && noconv && mm.linear) {    // the caller's buffer as it is: one write
                 f->write(st.addr + p.coff * fs, buf + (mm.base + p.ord) * ms, (size_t)(p.n * fs));
                 continue;
@@ -1558,70 +1784,121 @@ void Dataset::write(const Type& mt, const Shape& fsel, const Shape& msel, const 
     }
     bool heavy = !filters.empty() || n * fs > (32u << 20);
     int nth = (heavy && !ft.hasvlen()) ? std::min<int>(nthreads(), (int)tasks.size()) : 1;
+    bool grows = false;                     // the last chunks may get more elements later
+    for (int d = 0; d < r; d++) {
+        grows |= (size_t)d < space.maxdims.size() && space.maxdims[d] != space.dims[d];
+    }
+    const bool keeps = cbytes <= g_cachebytes / 2;
+    auto validOf = [&](const std::vector<u64>& sc) {
+        u64 v = 1;
+        for (int d = 0; d < r; d++) {
+            v *= std::min(st.cdims[d], space.dims[d] - sc[d] * st.cdims[d]);
+        }
+        return v;
+    };
+    // new chunks, complete and not filtered: one range of the file, filled from several threads
+    const u64 step = (cbytes + 7) / 8 * 8;
+    bool fresh = filters.empty() && !ft.hasvlen() && cache.empty() && st.idx != 2 && tasks.size() * step >= MAP_BYTES;
+    for (size_t t = 0; fresh && t < tasks.size(); t++) {
+        u64 got = 0;
+        for (const Piece& p : *tp[t]) {
+            got += p.n;
+        }
+        fresh = got == validOf(tasks[t]) && !chunks.count(tasks[t]);
+    }
+    if (fresh) {
+        const u64 at = f->alloc(tasks.size() * step);
+        OutMap out(f, at, tasks.size() * step, true);
+        if (out.p) {
+            pfor(tasks.size(), nthreads(), [&](size_t t) {
+                u8* const to = out.p + t * step;
+                if (validOf(tasks[t]) < cel) {
+                    fillpat(to, cel);
+                }
+                for (const Piece& p : *tp[t]) {
+                    mm.each(p.ord, p.n, [&](u64 mo, u64 so, u64 k) {
+                        xfer(buf + mo * ms, to + (p.coff + so) * fs, k);
+                    });
+                }
+            });
+            for (size_t t = 0; t < tasks.size(); t++) {
+                Chunk c;
+                c.addr = at + t * step;
+                c.size = cbytes;
+                chunks[tasks[t]] = c;
+            }
+            idirty = true;
+            return;
+        }
+        f->release(at, tasks.size() * step);
+    }
+    const bool some = !cache.empty();
     std::mutex wm;
     pfor(tasks.size(), nth, [&](size_t ti) {
         const std::vector<u64>& sc = tasks[ti];
         const std::vector<Piece>& ps = *tp[ti];
-        u64 valid = 1, got = 0;
-        for (int d = 0; d < r; d++) {
-            valid *= std::min(st.cdims[d], space.dims[d] - sc[d] * st.cdims[d]);
-        }
+        u64 valid = validOf(sc), got = 0;
         for (size_t i = 0; i < ps.size(); i++) {
             got += ps[i].n;
         }
-        Chunk old;
-        bool exists;
-        {
-            std::lock_guard<std::mutex> lk(wm);
-            auto it = chunks.find(sc);
-            exists = it != chunks.end() && it->second.addr != UNDEF;
-            if (exists) {
-                old = it->second;
+        const bool all = got >= valid && (valid == cel || !grows);
+        std::shared_ptr<Cached> c = some ? cached(sc) : nullptr;
+        if (!c) {
+            c = std::make_shared<Cached>();
+            {
+                std::lock_guard<std::mutex> lk(f->cmtx);
+                if (!f->bufs.empty() && f->bufs.back().size() == cbytes) {
+                    c->data.swap(f->bufs.back());
+                    f->bufs.pop_back();
+                }
             }
-        }
-        Bytes cb;
-        if (got < valid && exists) {
-            Bytes raw;
-            const u8* p = f->view(old.addr, (size_t)old.size, raw);
-            cb.assign(p, p + old.size);
-            if (!filters.empty()) {
-                unfilter(filters, old.mask, cb, (size_t)cbytes);
+            const bool cleared = c->data.empty();       // by resize
+            Chunk old;
+            if (got < valid) {
+                std::lock_guard<std::mutex> lk(wm);
+                auto it = chunks.find(sc);
+                if (it != chunks.end()) {
+                    old = it->second;
+                }
             }
-        } else {
-            cb.resize((size_t)cbytes);
-            fillpat(cb.data(), cel);
+            if (old.addr != UNDEF) {
+                Bytes raw;
+                const u8* p = f->view(old.addr, (size_t)old.size, raw);
+                c->data.assign(p, p + old.size);
+                if (!filters.empty()) {
+                    unfilter(filters, old.mask, c->data, (size_t)cbytes);
+                }
+            } else {
+                c->data.resize((size_t)cbytes);
+                if (got < cel && !(cleared && fill.empty())) {
+                    fillpat(c->data.data(), cel);
+                }
+            }
+            if (!all && keeps) {
+                keep(sc, c);
+            }
+        } else if (all) {
+            dropChunk(sc);
         }
         for (size_t i = 0; i < ps.size(); i++) {
             const Piece& p = ps[i];
             mm.each(p.ord, p.n, [&](u64 mo, u64 so, u64 k) {
-                xfer(buf + mo * ms, &cb[(size_t)((p.coff + so) * fs)], k);
+                xfer(buf + mo * ms, &c->data[(size_t)((p.coff + so) * fs)], k);
             });
         }
-        u32 mask = 0;
-        if (!filters.empty()) {
-            applyFilters(filters, cb, mask, fs);
-        }
-        std::lock_guard<std::mutex> lk(wm);
-        Chunk c = old;
-        if (exists && cb.size() <= old.size && (filters.empty() || st.idx == 0 || st.idx == 5 || st.idx == 3 || st.idx == 4)) {
-            c.size = filters.empty() ? old.size : cb.size();
+        if (all || !keeps) {
+            storeChunk(sc, c->data, wm);
         } else {
-            if (st.idx == 2) {
-                fail("implicit chunk index: chunk missing");
-            }
-            c.addr = f->alloc(cb.size());
-            c.size = cb.size();
+            c->dirty = true;
         }
-        if (c.addr != old.addr || c.size != old.size || mask != old.mask || !exists) {
-            idirty = true;
-        }
-        c.mask = mask;
-        f->write(c.addr, cb.data(), cb.size());
-        chunks[sc] = c;
     });
+    f->trimCache();
 }
 
 void Dataset::flush() {
+    if (st.cls == 2) {
+        syncChunks();
+    }
     if (!idirty || st.cls != 2) {
         return;
     }
@@ -1630,7 +1907,7 @@ void Dataset::flush() {
         idirty = false;
         return;
     }
-    st.addr = writeChunkTree(f, chunks, st.cdims, (u32)ftype->size);
+    st.addr = writeChunkTree(f, chunks, st.cdims, (u32)ftype->size, treenodes);
     st.idx = 0;
     st.ver = 3;
     st.esize = (u32)ftype->size;
@@ -1727,6 +2004,7 @@ void Dataset::extend(const std::vector<u64>& nd) {
         shrink |= nd[d] < space.dims[d];
     }
     if (shrink) {
+        syncChunks();               // every chunk is in the table
         fillOutside(nd);
     }
     space.dims = nd;
@@ -1737,6 +2015,8 @@ void Dataset::extend(const std::vector<u64>& nd) {
                 out |= it->first[d] * st.cdims[d] >= nd[d];
             }
             if (out) {
+                dropChunk(it->first);
+                node->f->release(it->second.addr, it->second.size);
                 chunks.erase(it++);
                 idirty = true;
             } else {
@@ -1752,6 +2032,7 @@ void Dataset::extend(const std::vector<u64>& nd) {
 }
 
 u64 Dataset::storageSize() {
+    syncChunks();
     if (st.cls == 0) {
         return st.inl.size();
     }

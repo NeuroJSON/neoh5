@@ -3,6 +3,9 @@
  * Copyright (C) 2026 Qianqian Fang <q.fang at neu.edu>
  * SPDX-License-Identifier: BSD-3-Clause OR GPL-3.0-or-later
  */
+#if defined(__GNUC__) && !defined(__clang__)
+    #pragma GCC optimize ("tree-vectorize")     // the conversion loops; not on at -O2 before GCC 12
+#endif
 #include "nh5.hpp"
 #include <cmath>
 #include <cstdlib>
@@ -714,6 +717,15 @@ template<class D, class S> static inline D clampcv(S v) {
 
 typedef void (*NumFn)(const u8*, size_t, u8*, size_t, size_t);
 template<class S, class D> static void numcv(const u8* s, size_t ss, u8* d, size_t ds, size_t n) {
+    if (ss == sizeof(S) && ds == sizeof(D)) {       // known steps: a loop the compiler can vectorize
+        for (size_t i = 0; i < n; i++) {
+            S v;
+            memcpy(&v, s + i * sizeof(S), sizeof(S));
+            D o = clampcv<D, S>(v);
+            memcpy(d + i * sizeof(D), &o, sizeof(D));
+        }
+        return;
+    }
     for (size_t i = 0; i < n; i++, s += ss, d += ds) {
         S v;
         memcpy(&v, s, sizeof(S));
@@ -881,7 +893,52 @@ static void packFloat(const Type& t, double v, u8* p) {
     }
 }
 
+NH5_WIDE static void swapRun2(const u8* s, u8* d, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        u16 v;
+        memcpy(&v, s + 2 * i, 2);
+        v = (u16)(v << 8 | v >> 8);
+        memcpy(d + 2 * i, &v, 2);
+    }
+}
+NH5_WIDE static void swapRun4(const u8* s, u8* d, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        u32 v;
+        memcpy(&v, s + 4 * i, 4);
+        v = v << 24 | (v & 0xff00) << 8 | (v >> 8 & 0xff00) | v >> 24;
+        memcpy(d + 4 * i, &v, 4);
+    }
+}
+NH5_WIDE static void swapRun8(const u8* s, u8* d, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        u64 v;
+        memcpy(&v, s + 8 * i, 8);
+        v = (v & 0x00ff00ff00ff00ffull) << 8 | (v >> 8 & 0x00ff00ff00ff00ffull);
+        v = (v & 0x0000ffff0000ffffull) << 16 | (v >> 16 & 0x0000ffff0000ffffull);
+        v = v << 32 | v >> 32;
+        memcpy(d + 8 * i, &v, 8);
+    }
+}
+/* n elements of esz bytes, one after the other, in the other byte order; s may be d */
+static bool swapRun(const u8* s, u8* d, size_t esz, size_t n) {
+    switch (esz) {
+        case 2:
+            swapRun2(s, d, n);
+            return true;
+        case 4:
+            swapRun4(s, d, n);
+            return true;
+        case 8:
+            swapRun8(s, d, n);
+            return true;
+        default:
+            return false;
+    }
+}
 static void bswapN(u8* p, size_t esz, size_t stride, size_t n) {
+    if (stride == esz && swapRun(p, p, esz, n)) {
+        return;
+    }
     for (size_t i = 0; i < n; i++, p += stride) {
         std::reverse(p, p + esz);
     }
@@ -960,6 +1017,9 @@ static void numconv(const Type& st, const u8* s, size_t ss, const Type& dt, u8* 
     // simple identity / byte-swap fast path
     if (si == di && si != 10) {
         if (ss == st.size && ds == dt.size) {
+            if (sswap != dswap && swapRun(s, d, st.size, n)) {
+                return;
+            }
             memcpy(d, s, n * st.size);
         } else
             for (size_t i = 0; i < n; i++) {
@@ -1094,23 +1154,28 @@ static void strcopy(const Type& st, const u8* s, size_t slen, const Type& dt, u8
 struct Ctx {
     File* f;
     bool sf, df;
+    File::HeapRef ref;              // the element of variable length read last
 };
 
 static void cvt(Ctx& c, const Type& st, const u8* s, size_t ss, const Type& dt, u8* d, size_t ds, size_t n);
 
-static void vlenRead(Ctx& c, const u8* s, u64& len, Bytes& obj) {
+/* p, n: the element's bytes, valid until the next call with c */
+static void vlenRead(Ctx& c, const u8* s, u64& len, const u8*& p, size_t& n) {
     len = getle(s, 4);
     int so = c.f ? c.f->so : 8;
     u64 a = getle(s + 4, so);
     u32 idx = (u32)getle(s + 4 + so, 4);
-    obj.clear();
+    p = nullptr;
+    n = 0;
     if (len == 0 && (a == 0 || a == UNDEF >> (64 - 8 * so))) {
         return;
     }
     if (a == 0 && idx == 0) {
         return;
     }
-    obj = c.f->gget(a, idx);
+    c.f->gref(a, idx, c.ref);
+    p = c.ref.p;
+    n = c.ref.n;
 }
 static void vlenWrite(Ctx& c, u8* d, u64 len, const u8* data, size_t nbytes, bool isnull) {
     int so = c.f->so;
@@ -1199,10 +1264,10 @@ static void cvt(Ctx& c, const Type& st, const u8* s, size_t ss, const Type& dt, 
             if (st.vstr) {
                 if (c.sf) {
                     u64 len;
-                    vlenRead(c, q, len, obj);
-                    src = obj.data();
-                    slen = std::min<u64>(len, obj.size());
-                    isnull = obj.empty() && getle(q + 4, c.f->so) == 0;
+                    size_t on;
+                    vlenRead(c, q, len, src, on);
+                    slen = std::min<u64>(len, on);
+                    isnull = !on && getle(q + 4, c.f->so) == 0;
                 } else {
                     memcpy(&mp, q, sizeof(char*));
                     src = (const u8*)mp;
@@ -1293,12 +1358,15 @@ static void cvt(Ctx& c, const Type& st, const u8* s, size_t ss, const Type& dt, 
             const u8* q = s + i * ss;
             u8* o = d + i * ds;
             u64 len;
-            Bytes obj;
             const u8* src;
+            Ctx c1 = Ctx();                         // the elements may have parts in the heap, too
+            c1.f = c.f;
+            c1.sf = c.sf;
+            c1.df = c.df;
             if (c.sf) {
-                vlenRead(c, q, len, obj);
-                src = obj.data();
-                if (len > obj.size() / std::max<size_t>(1, st.base->size)) {
+                size_t on;
+                vlenRead(c, q, len, src, on);
+                if (len > on / std::max<size_t>(1, st.base->size)) {
                     fail("a list is longer than its object in the heap");
                 }
             } else {
@@ -1309,9 +1377,8 @@ static void cvt(Ctx& c, const Type& st, const u8* s, size_t ss, const Type& dt, 
             }
             if (c.df) {
                 Bytes b((size_t)(len * dt.base->size));
-                Ctx c2 = c;
-                c2.df = true;
-                cvt(c2, *st.base, src, st.base->size, *dt.base, b.data(), dt.base->size, (size_t)len);
+                c1.df = true;
+                cvt(c1, *st.base, src, st.base->size, *dt.base, b.data(), dt.base->size, (size_t)len);
                 vlenWrite(c, o, len, b.data(), b.size(), false);
             } else {
                 hvl h;
@@ -1320,7 +1387,7 @@ static void cvt(Ctx& c, const Type& st, const u8* s, size_t ss, const Type& dt, 
                 if (len) {
                     memset(h.p, 0, (size_t)(len * dt.base->size));
                 }
-                cvt(c, *st.base, src, st.base->size, *dt.base, (u8*)h.p, dt.base->size, (size_t)len);
+                cvt(c1, *st.base, src, st.base->size, *dt.base, (u8*)h.p, dt.base->size, (size_t)len);
                 memcpy(o, &h, sizeof(h));
             }
         }

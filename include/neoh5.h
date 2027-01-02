@@ -183,6 +183,9 @@ NH5API void nh5_free(void* p);
 
 /* ---- tuning and plugins */
 NH5API void nh5_set_threads(int n);                   /* 0 = auto */
+/* memory for the decoded chunks that each open file keeps (default 64 MiB); 0 keeps none, and every
+ * write to a chunk goes to the file at once */
+NH5API void nh5_set_cache(uint64_t bytes);
 NH5API int nh5_register_filter(int id, const char* name, nh5_filter_fn fn);
 
 #ifdef __cplusplus

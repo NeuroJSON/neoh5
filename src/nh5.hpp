@@ -29,6 +29,13 @@
 namespace nh5 {
 
 struct GCol;
+/* loops worth compiling for the processor's wider registers, chosen when the program starts */
+#if defined(__x86_64__) && defined(__GLIBC__) && defined(__GNUC__) && !defined(__clang__) && !defined(__SANITIZE_ADDRESS__) \
+    && !defined(__SANITIZE_THREAD__)
+    #define NH5_WIDE __attribute__((optimize("tree-vectorize"), target_clones("avx2", "default")))
+#else
+    #define NH5_WIDE
+#endif
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
@@ -178,11 +185,13 @@ struct Rd {
 struct Wr {
     Bytes b;
     int so, sl;
-    explicit Wr(int so_ = 8, int sl_ = 8) : so(so_), sl(sl_) {}
+    explicit Wr(int so_ = 8, int sl_ = 8) : so(so_), sl(sl_) {
+        b.reserve(120);
+    }
     void u(u64 v, int n) {
-        size_t o = b.size();
-        b.resize(o + n);
-        putle(&b[o], v, n);
+        u8 t[8];
+        putle(t, v, n);
+        b.insert(b.end(), t, t + n);
     }
     void u1(u64 v) {
         u(v, 1);
@@ -400,6 +409,8 @@ struct Node {
     bool lcached = false;                       // link listing cache
     std::vector<Link> lcache;
     std::shared_ptr<JArray> jd;                 // a dataset of a JData document
+    std::unordered_map<std::string, size_t> aidx;   // attribute -> its place in msgs, when there are many
+    bool aok = false;                           // aidx is complete
     std::map<std::string, std::pair<u64, u64> > spilled;   // attribute -> its (addr, size) in dense storage
     explicit Node(File* f_, u64 a) : f(f_), addr(a) {}
     Msg* find(u16 type, int nth = 0);
@@ -453,6 +464,13 @@ struct Chunk {
     u32 mask = 0;
 };
 
+/* a chunk as the filters have not seen it, kept in memory (dataset.cpp) */
+struct Cached {
+    Bytes data;
+    bool dirty = false;         // newer than the file
+    u64 used = 0;               // when, for choosing what to drop
+};
+
 struct Store {
     u32 vidx = 0;               // virtual: the mappings' index in the heap collection at addr
     int cls = 1;                // 0 compact, 1 contiguous, 2 chunked, 3 virtual
@@ -492,7 +510,9 @@ struct Dataset {
     /* chunk table keyed by scaled coords */
     bool loaded = false, idirty = false;
     std::map<std::vector<u64>, Chunk> chunks;
-    std::mutex mtx;
+    std::map<std::vector<u64>, std::shared_ptr<Cached> > cache;   // some of the chunks, decoded
+    std::vector<u64> treenodes;         // the chunk index's blocks in the file, to be written again
+    std::mutex mtx;                     // of the cache
     /* virtual datasets (virtual.cpp) */
     std::vector<VMap> vmaps, vuse;      // as stored, and with unlimited ones resolved
     int vview = 1;                      // 0: up to the first missing source, 1: to the last available
@@ -502,6 +522,12 @@ struct Dataset {
     explicit Dataset(const NodeP& n);
     void load();                // parse messages
     void loadChunks();
+    std::shared_ptr<Cached> cached(const std::vector<u64>& sc);   // null: not in memory
+    void keep(const std::vector<u64>& sc, const std::shared_ptr<Cached>& c);
+    void storeChunks(std::vector<std::pair<std::vector<u64>, std::shared_ptr<Cached> > >& v);
+    void storeChunk(const std::vector<u64>& sc, Bytes& raw, std::mutex& m);
+    void syncChunks();          // changed chunks go to the file
+    void dropChunk(const std::vector<u64>& sc);
     void read(const Type& mt, const Shape& fsel, const Shape& msel, void* buf);
     void write(const Type& mt, const Shape& fsel, const Shape& msel, const void* buf);
     void extend(const std::vector<u64>& nd);
@@ -552,6 +578,7 @@ bool filterAvail(u16 id);
 void unfilter(const std::vector<Filter>& fl, u32 mask, Bytes& buf, size_t expect);
 void applyFilters(const std::vector<Filter>& fl, Bytes& buf, u32& mask, size_t esize);
 extern int g_nthreads;          // worker threads for chunk I/O (0 = auto)
+extern u64 g_cachebytes;        // decoded chunks in memory, for each file
 
 /* ---------------------------------------------------------------- file */
 struct File : std::enable_shared_from_this<File> {
@@ -573,6 +600,15 @@ struct File : std::enable_shared_from_this<File> {
     bool sbdirty = false;
     u64 eofSaved = UNDEF;         // end-of-file last written to the superblock
     u64 userblock = 0;
+    std::vector<Bytes> bufs;      // memory of chunks that were dropped, to be used again
+    u64 cachesz = 0, tick = 0;    // bytes of decoded chunks in memory, and a clock for their use
+    std::mutex cmtx;              // of these two
+    /* small writes past what the file holds are put together in memory first (File::write) */
+    Bytes tail;
+    u64 tailat = UNDEF;           // absolute position of tail[0]; UNDEF: no write yet
+    std::mutex tmtx;
+    bool shrunk = false;          // the last place was given up: the file gets shorter
+    std::multimap<u64, u64> spare;   // places given up since the file was opened: size -> address
     std::shared_ptr<JFile> jd;    // a JData document, not an HDF5 file
     std::vector<std::pair<u32, u64> > shared;             // shared message table: (message types, heap)
 
@@ -592,8 +628,12 @@ struct File : std::enable_shared_from_this<File> {
     void read(u64 a, void* buf, size_t n);
     const u8* view(u64 a, size_t n, Bytes& tmp);
     void cover(u64 a, u64 n);   // map again when [a, a + n) lies past the map (single-threaded)
-    void write(u64 a, const void* buf, size_t n);
+    void write(u64 a, const void* buf, size_t n, bool meta = false);      // meta: not an array's data
+    u8* mapOut(u64 a, u64 n);   // memory to write a large range through, or null
+    void unmapOut(u8* p, u64 a, u64 n);
     u64 alloc(u64 n, u64 align = 8);
+    void release(u64 a, u64 n);     // a place that nothing refers to any more
+    void trimCache();               // drop decoded chunks when there are too many
     Rd rd(const u8* p, size_t n) {
         return Rd(p, n, so, sl);
     }
@@ -607,10 +647,21 @@ struct File : std::enable_shared_from_this<File> {
     void close();
     /* global heap */
     Bytes gget(u64 col, u32 idx);
+    /* the same without a copy, for many objects: p is valid as long as hold, or own, is */
+    struct HeapRef {
+        u64 col = UNDEF;
+        std::shared_ptr<GCol> hold;
+        Bytes own;
+        const u8* p = nullptr;
+        size_t n = 0;
+    };
+    void gref(u64 col, u32 idx, HeapRef& r);
     void gput(const u8* data, size_t n, u64& col, u32& idx);
     void gflush();
     void writeSuper();
-    u64 fileSize();
+    u64 fileSize();             // with what is still in tail
+    u64 diskSize();
+    void flushTail();           // the caller holds tmtx, or is the only thread
 };
 typedef std::shared_ptr<File> FileP;
 

@@ -1142,6 +1142,9 @@ void nh5_free(void* p) {
 void nh5_set_threads(int n) {
     g_nthreads = n;
 }
+void nh5_set_cache(uint64_t bytes) {
+    g_cachebytes = bytes;
+}
 int nh5_register_filter(int id, const char* name, nh5_filter_fn fn) {
     NH5_TRY
     registerFilter((u16)id, name, (FilterFn)fn);

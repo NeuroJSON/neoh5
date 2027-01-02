@@ -303,6 +303,7 @@ def damage():
 
 jobs = [corpus,
         lambda: python("write: NeoH5 files read by libhdf5", "test_write.py", os.path.join(work, "w")),
+        lambda: python("chunks kept in memory", "test_cache.py", os.path.join(work, "c")),
         lambda: python("features beyond the corpus", "test_features.py", os.path.join(work, "f")),
         lambda: python("old forms, damaged chunks, limits", "test_formats.py", os.path.join(work, "o")),
         compat, lambda: api("values"), lambda: api("objects"), lambda: api("convert"), identifiers, native, codec, jdata, damage]

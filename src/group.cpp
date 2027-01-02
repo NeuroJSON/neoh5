@@ -562,6 +562,7 @@ static void compactGroup(Node& g, int& order, i64& next) {
     }
     std::vector<Msg> keep = g.msgs;
     g.msgs.clear();
+    g.aok = false;
     g.add(M_LINFO, encodeLinfo(order, next));
     if (!g.find(M_GINFO)) {
         bool has = false;
@@ -651,6 +652,7 @@ bool delLink(Node& g, const std::string& name) {
     for (size_t i = 0; i < g.msgs.size(); i++)
         if (g.msgs[i].type == M_LINK && decodeLink(g.msgs[i].data, g.f).name == name) {
             g.msgs.erase(g.msgs.begin() + i);
+            g.aok = false;
             break;
         }
     g.dirty = true;
@@ -795,17 +797,39 @@ std::vector<Attr> listAttrs(Node& o) {
     return rawAttrs(o, dense);
 }
 
-bool findAttr(Node& o, const std::string& name, Attr& out) {
-    for (size_t i = 0; i < o.msgs.size(); i++)
-        if (o.msgs[i].type == M_ATTR) {
-            // cheap name peek before a full decode
-            const Bytes& d = o.msgs[i].data;
-            if (attrNamed(d, name)) {
-                out = decodeAttr(d, o.f);
-                out.corder = o.msgs[i].corder;
-                return true;
+/* the place of an attribute among the messages, or UNDEF. Every change of msgs clears aok. */
+static size_t attrPlace(Node& o, const std::string& name) {
+    if (o.msgs.size() > 16) {
+        if (!o.aok) {
+            o.aidx.clear();
+            for (size_t i = 0; i < o.msgs.size(); i++) {
+                const Bytes& d = o.msgs[i].data;
+                if (o.msgs[i].type == M_ATTR && d.size() >= 8) {
+                    const size_t ns = (size_t)getle(&d[2], 2), off = d[0] == 3 ? 9 : 8;
+                    if (ns && off + ns <= d.size()) {
+                        o.aidx.insert(std::make_pair(std::string((const char*)&d[off], ns - 1), i));
+                    }
+                }
             }
+            o.aok = true;
         }
+        const auto it = o.aidx.find(name);
+        return it == o.aidx.end() ? (size_t)UNDEF : it->second;
+    }
+    for (size_t i = 0; i < o.msgs.size(); i++) {
+        if (o.msgs[i].type == M_ATTR && attrNamed(o.msgs[i].data, name)) {
+            return i;
+        }
+    }
+    return (size_t)UNDEF;
+}
+bool findAttr(Node& o, const std::string& name, Attr& out) {
+    const size_t at = attrPlace(o, name);
+    if (at != (size_t)UNDEF) {
+        out = decodeAttr(o.msgs[at].data, o.f);
+        out.corder = o.msgs[at].corder;
+        return true;
+    }
     if (denseAttrs(o)) {
         std::vector<Attr> v = listAttrs(o);
         for (size_t i = 0; i < v.size(); i++)
@@ -844,7 +868,7 @@ static u64 writeBT2Leaf(File* f, int type, size_t recsz, const std::vector<Bytes
     }
     l.cksum();
     l.zeros(nodesz - l.size());
-    f->write(root, l.b.data(), l.size());
+    f->write(root, l.b.data(), l.size(), true);
     Wr h = f->wr();
     h.sig("BTHD");
     h.u1(0);
@@ -859,7 +883,7 @@ static u64 writeBT2Leaf(File* f, int type, size_t recsz, const std::vector<Bytes
     h.len(recs.size());
     h.cksum();
     u64 a = f->alloc(h.size());
-    f->write(a, h.b.data(), h.size());
+    f->write(a, h.b.data(), h.size(), true);
     return a;
 }
 
@@ -899,7 +923,7 @@ std::vector<Msg> denseAttrMsgs(Node& o) {
         } else {
             at = std::make_pair(f->alloc(m.data.size()), (u64)m.data.size());
         }
-        f->write(at.first, m.data.data(), m.data.size());
+        f->write(at.first, m.data.data(), m.data.size(), true);
         used[n.name] = at;
         total += m.data.size();
         Wr h = f->wr();
@@ -954,7 +978,7 @@ std::vector<Msg> denseAttrMsgs(Node& o) {
     h.u2(0);
     h.cksum();
     u64 heap = f->alloc(h.size());
-    f->write(heap, h.b.data(), h.size());
+    f->write(heap, h.b.data(), h.size(), true);
     Rd r = f->rd(out[info].data.data(), out[info].data.size());
     r.u1();
     u8 fl = r.u1();
@@ -1023,18 +1047,26 @@ void putAttr(Node& o, const Attr& a) {
     if (o.ver > 1 && !o.find(M_AINFO)) {    // libhdf5 counts v2-header attributes via this message
         o.add(M_AINFO, encodeAinfo());
     }
+    const size_t at = attrPlace(o, a.name);
+    if (at != (size_t)UNDEF) {
+        countType(o.f, a.type, 1);
+        countType(o.f, decodeAttr(o.msgs[at].data, o.f).type, -1);
+        o.msgs[at].data = enc;
+        o.dirty = true;
+        return;
+    }
     i64 next = attrOrder(o) ? (i64)getle(&o.find(M_AINFO)->data[2], 2) : 0;
-    for (size_t i = 0; i < o.msgs.size(); i++)
-        if (o.msgs[i].type == M_ATTR && attrNamed(o.msgs[i].data, a.name)) {
-            countType(o.f, a.type, 1);
-            countType(o.f, decodeAttr(o.msgs[i].data, o.f).type, -1);
-            o.msgs[i].data = enc;
-            o.dirty = true;
-            return;
-        } else if (o.msgs[i].type == M_ATTR) {
+    for (size_t i = 0; i < o.msgs.size(); i++) {
+        if (o.msgs[i].type == M_ATTR) {
             next = std::max<i64>(next, o.msgs[i].corder + 1);
         }
+    }
+    const bool indexed = o.aok;
     o.add(M_ATTR, enc);
+    if (indexed) {
+        o.aidx[a.name] = o.msgs.size() - 1;
+        o.aok = true;
+    }
     countType(o.f, a.type, 1);
     o.msgs.back().corder = (u16)next;
     if (attrOrder(o)) {                 // the number of the next one
@@ -1049,6 +1081,7 @@ bool delAttr(Node& o, const std::string& name) {
         if (o.msgs[i].type == M_ATTR && attrNamed(o.msgs[i].data, name)) {
             countType(o.f, decodeAttr(o.msgs[i].data, o.f).type, -1);
             o.msgs.erase(o.msgs.begin() + i);
+            o.aok = false;
             o.dirty = true;
             return true;
         }

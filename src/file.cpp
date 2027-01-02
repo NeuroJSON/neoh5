@@ -24,6 +24,9 @@
     #include <unistd.h>
     #include <sys/mman.h>
 #endif
+#ifdef __linux__
+    #include <sys/vfs.h>
+#endif
 
 namespace nh5 {
 
@@ -115,29 +118,53 @@ u32 lookup3(const void* data, size_t length, u32 initval) {
     return c;
 }
 
-u32 fletcher32(const u8* data, size_t _len) {
-    size_t len = _len / 2;
-    u32 s1 = 0, s2 = 0;
-    while (len) {
-        size_t t = len > 360 ? 360 : len;
-        len -= t;
-        do {
-            s1 += (u32)(((u16)data[0]) << 8) | ((u16)data[1]);
-            data += 2;
-            s2 += s1;
-        } while (--t);
-        s1 = (s1 & 0xffff) + (s1 >> 16);
-        s2 = (s2 & 0xffff) + (s2 >> 16);
+/* sums of 128 big-endian words, and of each word times the number of words from it to the end */
+NH5_WIDE static void fletcherBlock(const u8* p, u32& sum, u32& weighted) {
+    u16 w[128];
+    memcpy(w, p, sizeof w);
+    const u16 probe = 1;
+    const bool big = !*(const u8*)&probe;
+    u32 a = 0, b = 0;
+    for (u32 k = 0; k < 128; k++) {
+        const u32 v = big ? w[k] : (u16)(w[k] << 8 | w[k] >> 8);
+        a += v;
+        b += v * (128 - k);
     }
-    if (_len % 2) {
-        s1 += (u32)(((u16) * data) << 8);
+    sum = a;
+    weighted = b;
+}
+
+u32 fletcher32(const u8* data, size_t len) {
+    // Both sums are kept modulo 65535. Folding carries, as the definition does, never turns a sum that is
+    // not zero into zero: a multiple of 65535 is 65535 then.
+    u64 s1 = 0, s2 = 0;
+    bool any = false;
+    size_t n = len / 2;
+    for (; n >= 128; n -= 128, data += 256) {
+        u32 a, b;
+        fletcherBlock(data, a, b);
+        s2 = (s2 + 128 * s1 + b) % 65535;
+        s1 = (s1 + a) % 65535;
+        any |= a != 0;
+    }
+    for (; n; n--, data += 2) {
+        const u32 v = (u32)data[0] << 8 | data[1];
+        s1 += v;
         s2 += s1;
-        s1 = (s1 & 0xffff) + (s1 >> 16);
-        s2 = (s2 & 0xffff) + (s2 >> 16);
+        any |= v != 0;
     }
-    s1 = (s1 & 0xffff) + (s1 >> 16);
-    s2 = (s2 & 0xffff) + (s2 >> 16);
-    return (s2 << 16) | s1;
+    if (len % 2) {
+        s1 += (u32) * data << 8;
+        s2 += s1;
+        any |= *data != 0;
+    }
+    s1 %= 65535;
+    s2 %= 65535;
+    if (any) {
+        s1 = s1 ? s1 : 65535;
+        s2 = s2 ? s2 : 65535;
+    }
+    return (u32)(s2 << 16 | s1);
 }
 
 /* ---------------------------------------------------------------- raw I/O */
@@ -193,6 +220,10 @@ static void pwriteAll(int fd, const void* buf, size_t n, u64 off) {
 }
 
 u64 File::fileSize() {
+    const u64 n = diskSize();
+    return tail.empty() ? n : std::max(n, tailat + tail.size());
+}
+u64 File::diskSize() {
 #ifdef _WIN32
     struct _stati64 st;
     if (_fstati64(fd, &st)) {
@@ -214,9 +245,19 @@ void File::read(u64 a, void* buf, size_t n) {
     u64 abs = base + a;
     if (map && n <= mapsz && abs <= mapsz - n) {   /* (no wrap-around for corrupt sizes) */
         memcpy(buf, map + abs, n);
-    } else {
-        preadAll(fd, buf, n, abs);
+        return;
     }
+    if (rw) {
+        std::lock_guard<std::mutex> lk(tmtx);
+        if (!tail.empty() && abs + n > tailat) {
+            if (abs >= tailat && n <= tail.size() && abs - tailat <= tail.size() - n) {
+                memcpy(buf, &tail[(size_t)(abs - tailat)], n);
+                return;
+            }
+            flushTail();
+        }
+    }
+    preadAll(fd, buf, n, abs);
 }
 void File::cover(u64 a, u64 n) {
 #if !NEOH5_NO_MAPS
@@ -228,7 +269,8 @@ void File::cover(u64 a, u64 n) {
     if (map && n <= mapsz && abs <= mapsz - n) {
         return;
     }
-    u64 sz = fileSize();
+    flushTail();
+    u64 sz = diskSize();
     if (abs > sz || n > sz - abs) {
         return;
     }
@@ -257,20 +299,117 @@ const u8* File::view(u64 a, size_t n, Bytes& tmp) {
         fail("read beyond the end of the file");   /* a corrupt size or address */
     }
     tmp.resize(n);
-    if (n) {
-        preadAll(fd, tmp.data(), n, abs);
-    }
+    read(a, tmp.data(), n);
     return tmp.data();
 }
-void File::write(u64 a, const void* buf, size_t n) {
+void File::write(u64 a, const void* buf, size_t n, bool meta) {
     if (!rw) {
         fail("file is read-only");
     }
-    if (n) {
-        pwriteAll(fd, buf, n, base + a);
+    if (!n) {
+        return;
+    }
+    const u64 abs = base + a;
+    {
+        // A file is full of small pieces, and each write call costs as much as copying some kilobytes:
+        // those past the end of the file go to memory, up to a limit, and then to the file as one.
+        const size_t limit = 32u << 20, small = meta ? limit / 2 : 64u << 10;
+        std::lock_guard<std::mutex> lk(tmtx);
+        if (tailat == UNDEF) {
+            tailat = diskSize();
+        }
+        if (n <= small && abs >= tailat) {
+            const u64 gap = abs - tailat;
+            if (gap > tail.size() + small || gap + n > limit) {
+                flushTail();
+                tailat = abs;
+            }
+            const size_t at = (size_t)(abs - tailat);
+            if (tail.size() < at + n) {
+                tail.resize(at + n);
+            }
+            memcpy(&tail[at], buf, n);
+            return;
+        }
+        if (abs + n > tailat) {
+            flushTail();                // this write may lie over it
+            tailat = std::max(tailat, abs + n);
+        }
+    }
+    pwriteAll(fd, buf, n, abs);
+}
+void File::flushTail() {
+    if (!tail.empty()) {
+        pwriteAll(fd, tail.data(), tail.size(), tailat);
+        tailat += tail.size();
+        tail.clear();
+    }
+}
+/* Writing through a map lets several threads copy at once, which write calls to one file do not.
+ * Space must be certain first: a full disk is an error for a write call, but a signal for a map. */
+u8* File::mapOut(u64 a, u64 n) {
+#ifdef __linux__
+    const u64 abs = base + a, page = (u64)sysconf(_SC_PAGESIZE), lo = abs / page * page;
+    struct statfs fs;
+    {
+        std::lock_guard<std::mutex> lk(tmtx);
+        flushTail();
+        tailat = std::max(tailat == UNDEF ? diskSize() : tailat, abs + n);
+    }
+    if (!rw || fstatfs(fd, &fs)) {
+        return nullptr;
+    }
+    if (fs.f_type == 0x01021994) {          // in memory: reserving would clear all pages first
+        if ((u64)fs.f_bavail * (u64)fs.f_bsize < 2 * n + (256u << 20)) {
+            return nullptr;
+        }
+        if (diskSize() < abs + n && ftruncate(fd, (off_t)(abs + n))) {
+            return nullptr;
+        }
+    } else if (fallocate(fd, 0, (off_t)abs, (off_t)n)) {
+        return nullptr;
+    }
+    void* m = mmap(nullptr, (size_t)(abs + n - lo), PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)lo);
+    return m == MAP_FAILED ? nullptr : (u8*)m + (abs - lo);
+#else
+    (void)a;
+    (void)n;
+    return nullptr;
+#endif
+}
+void File::unmapOut(u8* p, u64 a, u64 n) {
+#ifdef __linux__
+    const u64 page = (u64)sysconf(_SC_PAGESIZE), head = (base + a) % page;
+    munmap(p - head, (size_t)(n + head));
+#else
+    (void)p;
+    (void)a;
+    (void)n;
+#endif
+}
+void File::release(u64 a, u64 n) {
+    if (a + n == eof) {
+        eof = a;                    // the last place in the file
+        shrunk = true;
+        return;
+    }
+    if (n >= 64 && a % 8 == 0) {
+        spare.insert(std::make_pair(n, a));
     }
 }
 u64 File::alloc(u64 n, u64 align) {
+    if (align == 8 && !spare.empty() && n >= 64) {
+        // a place that is not much too large
+        auto it = spare.lower_bound(n);
+        if (it != spare.end() && it->first - n <= n / 4) {
+            const u64 a = it->second, left = it->first - n, cut = (n + 7) / 8 * 8;
+            spare.erase(it);
+            if (left >= 64 + 7) {
+                spare.insert(std::make_pair(left - (cut - n), a + cut));
+            }
+            return a;
+        }
+    }
     u64 a = (eof + align - 1) / align * align;
     eof = a + n;
     return a;
@@ -489,7 +628,7 @@ void File::writeSuper() {
                 memset(&sbraw[ce + 8], 0, 16);
             }
         }
-        write(0, sbraw.data(), sbraw.size());
+        write(0, sbraw.data(), sbraw.size(), true);
         sbdirty = false;
         return;
     }
@@ -504,7 +643,7 @@ void File::writeSuper() {
     w.addr(eof + base);
     w.addr(root);
     w.cksum();
-    write(0, w.b.data(), w.size());
+    write(0, w.b.data(), w.size(), true);
     sbdirty = false;
 }
 
@@ -522,12 +661,14 @@ void File::flush() {
         }
     }
     writeSuper();
-    if (fileSize() < base + eof) {
+    flushTail();
+    const u64 size = diskSize();
+    if (size < base + eof || (shrunk && size > base + eof)) {
 #ifdef _WIN32
         _chsize_s(fd, (long long)(base + eof));
 #else
         if (ftruncate(fd, (off_t)(base + eof))) {
-            fail("cannot extend file");
+            fail("cannot change the size of the file");
         }
 #endif
     }
@@ -574,14 +715,16 @@ Msg* Node::find(u16 type, int nth) {
     return nullptr;
 }
 void Node::add(u16 type, const Bytes& d, u8 fl) {
+    aok = aok && type != M_ATTR;
     Msg m;
     m.type = type;
     m.flags = fl;
     m.data = d;
-    msgs.push_back(m);
+    msgs.push_back(std::move(m));
     dirty = true;
 }
 void Node::drop(u16 type) {
+    aok = false;
     size_t j = 0;
     for (size_t i = 0; i < msgs.size(); i++)
         if (msgs[i].type != type) {
@@ -614,19 +757,26 @@ void Node::setRefs(u32 n) {
 }
 
 NodeKind Node::kind() {
-    if (find(M_LAYOUT)) {
-        return N_DATASET;
+    NodeKind k = N_UNKNOWN;
+    for (size_t i = 0; i < msgs.size(); i++) {
+        switch (msgs[i].type) {
+            case M_LAYOUT:
+                return N_DATASET;
+            case M_STAB:
+            case M_LINFO:
+            case M_LINK:
+                return N_GROUP;         // it can have very many messages, one for each link
+            case M_DTYPE:
+                k = N_TYPE;
+                break;
+            case M_GINFO:
+                k = k == N_UNKNOWN ? N_GROUP : k;
+                break;
+            default:
+                break;
+        }
     }
-    if (find(M_STAB) || find(M_LINFO) || find(M_LINK)) {
-        return N_GROUP;
-    }
-    if (find(M_DTYPE)) {
-        return N_TYPE;
-    }
-    if (find(M_GINFO)) {
-        return N_GROUP;
-    }
-    return N_UNKNOWN;
+    return k;
 }
 
 /* the most continuation blocks one object header may chain (real files use a few) */
@@ -664,7 +814,7 @@ static void parseMsgs(Node& n, const u8* p, size_t len, std::vector<std::pair<u6
                 m.data = sharedMsg(n.f, m.type, m.data);          // a committed datatype stays a reference
                 m.flags &= ~2;
             }
-            n.msgs.push_back(m);
+            n.msgs.push_back(std::move(m));
         }
     }
 }
@@ -680,7 +830,8 @@ NodeP File::node(u64 addr) {
     if (addr == UNDEF || addr >= eof + (1ull << 40)) {
         fail("invalid object address");
     }
-    NodeP n(new Node(this, addr));
+    NodeP n = std::make_shared<Node>(this, addr);
+    n->msgs.reserve(8);
     Bytes tmp;
     const u8* h = view(addr, 16, tmp);
     std::vector<std::pair<u64, u64> > todo;
@@ -803,6 +954,7 @@ void File::saveNode(Node& n) {
         }
         u64 cap = n.blocks[b].second;
         Wr w(so, sl);
+        w.b.reserve((size_t)cap);
         auto hdr = [&](u16 type, size_t sz, u8 fl, u16 co) {
             if (n.ver == 1) {
                 w.u2(type);
@@ -865,7 +1017,7 @@ void File::saveNode(Node& n) {
         } else {
             w.zeros(left);
         }
-        out.push_back(w.b);
+        out.push_back(std::move(w.b));
         if (!more) {
             n.blocks.resize(b + 1);
             break;
@@ -882,9 +1034,9 @@ void File::saveNode(Node& n) {
                 h.u4(n.nref);
                 h.u4(n.blocks[0].second);
                 h.zeros(4);
-                write(n.addr, h.b.data(), h.size());
+                write(n.addr, h.b.data(), h.size(), true);
             }
-            write(n.blocks[b].first, out[b].data(), out[b].size());
+            write(n.blocks[b].first, out[b].data(), out[b].size(), true);
         } else if (b == 0) {
             Wr h(so, sl);
             h.sig("OHDR");
@@ -900,15 +1052,16 @@ void File::saveNode(Node& n) {
                 h.raw(q, 4);
             }
             h.u(n.blocks[0].second, 1 << (n.oflags & 3));
+            h.b.reserve(h.size() + out[0].size() + 4);
             h.raw(out[0].data(), out[0].size());
             h.cksum();
-            write(n.addr, h.b.data(), h.size());
+            write(n.addr, h.b.data(), h.size(), true);
         } else {
             Wr h(so, sl);
             h.sig("OCHK");
             h.raw(out[b].data(), out[b].size());
             h.cksum();
-            write(n.blocks[b].first - 4, h.b.data(), h.size());
+            write(n.blocks[b].first - 4, h.b.data(), h.size(), true);
         }
     }
     n.dirty = false;
@@ -919,66 +1072,92 @@ static void gfinish(File& f);
 
 struct GCol {
     Bytes raw;
-    std::map<u32, std::pair<size_t, size_t> > obj;
+    std::vector<std::pair<size_t, size_t> > obj;      // by index: offset and size; offset 0: none
 };
 
-Bytes File::gget(u64 col, u32 idx) {
-    if (jd) {
-        return jdHeap(this, col, idx);
+static std::shared_ptr<GCol> loadCollection(File* f, u64 col) {
+    const int sl = f->sl;
+    std::shared_ptr<GCol> g(new GCol());
+    Bytes tmp;
+    const u8* h = f->view(col, 8 + sl, tmp);
+    if (memcmp(h, "GCOL", 4)) {
+        fail("bad global heap collection");
     }
-    std::lock_guard<std::mutex> lk(gmtx);
-    if (col == gcol && !gbuf.empty()) {     // collection still being written
-        Rd r(gbuf.data(), gused, so, sl);
-        r.skip(8 + sl);
-        while (r.left() >= (size_t)(8 + sl)) {
-            u32 i = r.u2();
-            r.skip(6);
-            u64 n = r.len();
-            if (i == idx) {
-                if (n > r.left()) {
-                    fail("corrupt global heap");
+    u64 sz = getle(h + 8, sl);
+    if (sz > f->fileSize()) {
+        fail("global heap collection is larger than the file");
+    }
+    g->raw.resize(sz);
+    f->read(col, g->raw.data(), sz);
+    Rd r(g->raw.data(), sz, f->so, sl);
+    r.skip(8 + sl);
+    while (r.left() >= (size_t)(8 + sl)) {
+        u32 i = r.u2();
+        r.skip(6);
+        u64 n = r.len();
+        if (i == 0) {
+            break;
+        }
+        if (n > r.left()) {
+            fail("corrupt global heap");
+        }
+        if (i >= g->obj.size()) {
+            g->obj.resize(i + 1);
+        }
+        g->obj[i] = std::make_pair(r.pos(), (size_t)n);
+        r.skip(std::min<u64>(r.left(), (n + 7) / 8 * 8));
+    }
+    return g;
+}
+
+void File::gref(u64 col, u32 idx, HeapRef& o) {
+    if (o.col != col || !o.hold) {
+        o.hold.reset();
+        o.col = col;
+        if (jd) {
+            o.own = jdHeap(this, col, idx);
+            o.p = o.own.data();
+            o.n = o.own.size();
+            return;
+        }
+        std::lock_guard<std::mutex> lk(gmtx);
+        if (col == gcol && !gbuf.empty()) {     // collection still being written
+            Rd r(gbuf.data(), gused, so, sl);
+            r.skip(8 + sl);
+            while (r.left() >= (size_t)(8 + sl)) {
+                u32 i = r.u2();
+                r.skip(6);
+                u64 n = r.len();
+                if (i == idx) {
+                    if (n > r.left()) {
+                        fail("corrupt global heap");
+                    }
+                    o.own.assign(r.p, r.p + n);
+                    o.p = o.own.data();
+                    o.n = o.own.size();
+                    return;
                 }
-                return Bytes(r.p, r.p + n);
+                r.skip((n + 7) / 8 * 8);
             }
-            r.skip((n + 7) / 8 * 8);
+            fail("global heap object not found");
         }
-        fail("global heap object not found");
+        std::shared_ptr<GCol>& g = gheap[col];
+        if (!g) {
+            g = loadCollection(this, col);
+        }
+        o.hold = g;
     }
-    std::shared_ptr<GCol>& g = gheap[col];
-    if (!g) {
-        g.reset(new GCol());
-        Bytes tmp;
-        const u8* h = view(col, 8 + sl, tmp);
-        if (memcmp(h, "GCOL", 4)) {
-            fail("bad global heap collection");
-        }
-        u64 sz = getle(h + 8, sl);
-        if (sz > fileSize()) {
-            fail("global heap collection is larger than the file");
-        }
-        g->raw.resize(sz);
-        read(col, g->raw.data(), sz);
-        Rd r(g->raw.data(), sz, so, sl);
-        r.skip(8 + sl);
-        while (r.left() >= (size_t)(8 + sl)) {
-            u32 i = r.u2();
-            r.skip(6);
-            u64 n = r.len();
-            if (i == 0) {
-                break;
-            }
-            if (n > r.left()) {
-                fail("corrupt global heap");
-            }
-            g->obj[i] = std::make_pair(r.pos(), (size_t)n);
-            r.skip(std::min<u64>(r.left(), (n + 7) / 8 * 8));
-        }
-    }
-    auto it = g->obj.find(idx);
-    if (it == g->obj.end()) {
+    if (idx >= o.hold->obj.size() || !o.hold->obj[idx].first) {
         fail("global heap object %u not found", idx);
     }
-    return Bytes(g->raw.begin() + it->second.first, g->raw.begin() + it->second.first + it->second.second);
+    o.p = o.hold->raw.data() + o.hold->obj[idx].first;
+    o.n = o.hold->obj[idx].second;
+}
+
+Bytes File::gget(u64 col, u32 idx) {
+    HeapRef r;
+    gref(col, idx, r);
+    return Bytes(r.p, r.p + r.n);
 }
 
 void File::gput(const u8* data, size_t n, u64& col, u32& idx) {
@@ -1025,7 +1204,7 @@ static void gfinish(File& f) {
         memset(p, 0, 8);
         putle(p + 8, left, f.sl);
     }
-    f.write(f.gcol, f.gbuf.data(), f.gbuf.size());
+    f.write(f.gcol, f.gbuf.data(), f.gbuf.size(), true);
     f.gheap.erase(f.gcol);
     f.gcol = UNDEF;
     f.gbuf.clear();

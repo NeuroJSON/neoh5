@@ -16,7 +16,8 @@ dependencies.
   format of HDF5 1.8, which every later version reads (virtual datasets need 1.10, the native
   complex type 2.0).
 - **Datasets**: compact, contiguous, chunked and virtual; resizing; hyperslab, point and combined
-  selections; fill values. Chunks are read, written and compressed in parallel threads.
+  selections; fill values. Chunks are read, written and compressed in parallel threads. Chunks used in
+  part stay in memory (`nh5_set_cache`), so rows can be read or appended one at a time.
 - **Virtual datasets**: any mapping, unlimited selections that grow with a source, numbered
   sources (`%b`); reading, writing through to the sources, and creating.
 - **Filters**: deflate, shuffle, Fletcher-32, N-bit, scale-offset and LZF, and filters that a
