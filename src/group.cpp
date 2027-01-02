@@ -455,6 +455,10 @@ static std::vector<Link> rawLinks(Node& g) {
     return v;
 }
 
+std::vector<Link> storedLinks(Node& g) {
+    return rawLinks(g);
+}
+
 std::vector<Link> listLinks(Node& g) {
     if (!g.lcached) {
         g.lcache = rawLinks(g);
@@ -527,6 +531,13 @@ void makeGroup(Node& n, int order) {
         n.add(M_AINFO, encodeAinfo());
     }
     n.lcached = false;
+}
+
+void setLinks(Node& g, const std::vector<Link>& v) {
+    g.find(M_LINFO)->data = encodeLinfo(3, (i64)v.size());
+    for (const Link& l : v) {
+        g.add(M_LINK, encodeLink(l));
+    }
 }
 
 /* convert any group to compact new-style storage */
@@ -1039,6 +1050,9 @@ void countType(File* f, const TypeP& t, int change) {
 
 void putAttr(Node& o, const Attr& a) {
     writable(o);
+    if (o.f->jw) {
+        jdCheckAttr(o, a);
+    }
     Bytes enc = encodeAttr(a);
     if (enc.size() > kMaxAttrMsg && o.ver == 1) {
         fail("attribute '%s' (%zu bytes) is too large for an object in the format before HDF5 1.8", a.name.c_str(), enc.size());

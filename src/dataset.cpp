@@ -22,7 +22,7 @@ namespace nh5 {
 int g_nthreads = 0;
 static std::atomic<int> g_inner_threads(1);   // threads available inside one job of pfor
 
-static int nthreads() {
+int nthreads() {
     if (g_nthreads > 0) {
         return g_nthreads;
     }
@@ -30,8 +30,7 @@ static int nthreads() {
     return n ? (int)std::min(n, 16u) : 4;
 }
 
-/* fn(0) ... fn(n-1) on up to nth threads; few jobs leave each of them several threads of its own */
-static void pfor(size_t n, int nth, const std::function<void(size_t)>& fn) {
+void pfor(size_t n, int nth, const std::function<void(size_t)>& fn) {
     const int workers = (int)std::min<size_t>(n ? n : 1, (size_t)std::max(nth, 1));
     g_inner_threads = std::max(1, nthreads() / workers);
 #ifndef NEOH5_EXTERNAL_DEFLATE
@@ -1184,6 +1183,23 @@ void Dataset::dropChunk(const std::vector<u64>& sc) {
  * m guards the chunk table and the file's free space: several threads may store chunks at once */
 void Dataset::storeChunk(const std::vector<u64>& sc, Bytes& raw, std::mutex& m) {
     File* f = node->f;
+    if (f->jw) {
+        Chunk c;
+        jdPack(*this, sc, raw, c);
+        {
+            std::lock_guard<std::mutex> lk(m);
+            auto it = chunks.find(sc);
+            if (it != chunks.end()) {
+                f->release(it->second.addr, it->second.size);
+            }
+            c.addr = f->alloc(raw.size());
+            c.size = raw.size();
+            idirty = true;
+            chunks[sc] = c;
+        }
+        f->write(c.addr, raw.data(), raw.size());
+        return;
+    }
     u32 mask = 0;
     if (!filters.empty()) {
         applyFilters(filters, raw, mask, ftype->size);
@@ -1216,7 +1232,7 @@ void Dataset::storeChunk(const std::vector<u64>& sc, Bytes& raw, std::mutex& m) 
 
 void Dataset::storeChunks(std::vector<std::pair<std::vector<u64>, std::shared_ptr<Cached> > >& v) {
     std::mutex m;
-    if (filters.empty() && v.size() > 1 && st.idx != 2) {
+    if (filters.empty() && v.size() > 1 && st.idx != 2 && !node->f->jw) {
         // new chunks that are stored as they are: side by side, copied from several threads
         const u64 size = v[0].second->data.size(), step = (size + 7) / 8 * 8;
         std::vector<size_t> add;
@@ -1243,9 +1259,9 @@ void Dataset::storeChunks(std::vector<std::pair<std::vector<u64>, std::shared_pt
             }
         }
     }
-    const bool many = !filters.empty() && v.size() > 1;
+    const bool many = (!filters.empty() || node->f->jw) && v.size() > 1;
     pfor(v.size(), many ? std::min<int>(nthreads(), (int)v.size()) : 1, [&](size_t i) {
-        if (filters.empty() && v[i].second->dirty) {
+        if (filters.empty() && v[i].second->dirty && !node->f->jw) {
             storeChunk(v[i].first, v[i].second->data, m);       // its bytes are only read
         } else if (v[i].second->dirty) {
             Bytes raw(v[i].second->data);
@@ -1270,6 +1286,9 @@ void Dataset::syncChunks() {
 /* Too much in memory: the chunks that were not used for longest go, down to half of the limit, so
  * that the changed ones among them are compressed side by side. */
 void File::trimCache() {
+    if (jw) {
+        jdSpill(this);
+    }
     if (cachesz <= g_cachebytes) {
         return;
     }
@@ -1457,7 +1476,7 @@ void Dataset::read(const Type& mt, const Shape& fsel, const Shape& msel, void* v
     }
     u64 cbytes = chunkBytes();
     // a chunk that this call does not read completely is kept, for the next call
-    const bool keeps = !filters.empty() && cbytes <= g_cachebytes / 2;
+    const bool keeps = (!filters.empty() || f->jw) && cbytes <= g_cachebytes / 2;
     const bool some = !cache.empty();       // asked for here: other threads add to it below
     auto getChunk = [&](const std::vector<u64>& sc, Bytes & tmp, bool all, std::shared_ptr<Cached>& hold) -> const u8* {
         if (some && (hold = cached(sc))) {
@@ -1480,6 +1499,16 @@ void Dataset::read(const Type& mt, const Shape& fsel, const Shape& msel, void* v
             return nullptr;
         }
         const Chunk& c = it->second;
+        if (f->jw) {
+            const u8* p = jdUnpack(*this, c, tmp);
+            if (!all && keeps && p == tmp.data()) {
+                hold = std::make_shared<Cached>();
+                hold->data.swap(tmp);
+                keep(sc, hold);
+                return hold->data.data();
+            }
+            return p;
+        }
         const u32 mask = chunkMask(sc, c);
         if (filters.empty() || mask == ~0u) {
             return f->view(c.addr, (size_t)cbytes, tmp);
@@ -1638,6 +1667,9 @@ void Dataset::write(const Type& mt, const Shape& fsel, const Shape& msel, const 
         virtualIO(mt, fsel, msel, const_cast<u8*>(buf), true);
         return;
     }
+    if (node->jd && (st.cls != 1 || st.addr == UNDEF || ftype->hasvlen())) {
+        jdAdopt(*this);                 // else the elements lie in the file as in memory
+    }
     const Type& ft = *ftype;
     size_t fs = ft.size, ms = mt.size;
     bool noconv = !ft.hasvlen() && same(ft, mt);
@@ -1670,7 +1702,7 @@ void Dataset::write(const Type& mt, const Shape& fsel, const Shape& msel, const 
     if (st.cls != 2) {
         u64 total = space.npoints() * fs;
         if (st.cls == 1 && st.addr == UNDEF) {      // late allocation
-            st.addr = f->alloc(total);
+            st.addr = f->jw ? jdAlloc(f, total, jdPlain(ft)) : f->alloc(total);
             st.size = total;
             // the fill is written only where this write does not cover the dataset
             Bytes z((size_t)std::min<u64>(n == space.npoints() ? 0 : total, 1u << 20));
@@ -1739,6 +1771,9 @@ void Dataset::write(const Type& mt, const Shape& fsel, const Shape& msel, const 
             node->find(M_LAYOUT)->data = encodeLayout(st);
             node->dirty = true;
         }
+        if (f->jw) {
+            f->trimCache();
+        }
         return;
     }
 
@@ -1782,7 +1817,7 @@ void Dataset::write(const Type& mt, const Shape& fsel, const Shape& msel, const 
         tasks.push_back(it->first);
         tp.push_back(&it->second);
     }
-    bool heavy = !filters.empty() || n * fs > (32u << 20);
+    bool heavy = !filters.empty() || n * fs > (32u << 20) || (f->jw && tasks.size() * cbytes > (1u << 20));
     int nth = (heavy && !ft.hasvlen()) ? std::min<int>(nthreads(), (int)tasks.size()) : 1;
     bool grows = false;                     // the last chunks may get more elements later
     for (int d = 0; d < r; d++) {
@@ -1797,8 +1832,8 @@ void Dataset::write(const Type& mt, const Shape& fsel, const Shape& msel, const 
         return v;
     };
     // new chunks, complete and not filtered: one range of the file, filled from several threads
-    const u64 step = (cbytes + 7) / 8 * 8;
-    bool fresh = filters.empty() && !ft.hasvlen() && cache.empty() && st.idx != 2 && tasks.size() * step >= MAP_BYTES;
+    const u64 head = f->jw ? 32 : 0, step = (cbytes + head + 7) / 8 * 8;     // head: of each array in a document
+    bool fresh = (!f->jw || (jdNumber(ft) && fs > 1)) && filters.empty() && !ft.hasvlen() && cache.empty() && st.idx != 2 && tasks.size() * step >= MAP_BYTES;
     for (size_t t = 0; fresh && t < tasks.size(); t++) {
         u64 got = 0;
         for (const Piece& p : *tp[t]) {
@@ -1807,11 +1842,14 @@ void Dataset::write(const Type& mt, const Shape& fsel, const Shape& msel, const 
         fresh = got == validOf(tasks[t]) && !chunks.count(tasks[t]);
     }
     if (fresh) {
-        const u64 at = f->alloc(tasks.size() * step);
+        const u64 at = f->jw ? jdAlloc(f, tasks.size() * step, true) : f->alloc(tasks.size() * step);
         OutMap out(f, at, tasks.size() * step, true);
+        std::vector<Chunk> made(tasks.size());
         if (out.p) {
             pfor(tasks.size(), nthreads(), [&](size_t t) {
-                u8* const to = out.p + t * step;
+                const bool cut = f->jw && validOf(tasks[t]) < cel;
+                Bytes full(cut ? (size_t)cbytes : 0);
+                u8* const to = cut ? full.data() : out.p + t * step + head;
                 if (validOf(tasks[t]) < cel) {
                     fillpat(to, cel);
                 }
@@ -1820,12 +1858,12 @@ void Dataset::write(const Type& mt, const Shape& fsel, const Shape& msel, const 
                         xfer(buf + mo * ms, to + (p.coff + so) * fs, k);
                     });
                 }
+                made[t].addr = at + t * step + head;
+                made[t].size = cut ? jdClip(*this, tasks[t], to, out.p + t * step + head, made[t].ext) : cbytes;
+                made[t].mask = f->jw ? 1 : 0;
             });
             for (size_t t = 0; t < tasks.size(); t++) {
-                Chunk c;
-                c.addr = at + t * step;
-                c.size = cbytes;
-                chunks[tasks[t]] = c;
+                chunks[tasks[t]] = made[t];
             }
             idirty = true;
             return;
@@ -1861,7 +1899,12 @@ void Dataset::write(const Type& mt, const Shape& fsel, const Shape& msel, const 
                     old = it->second;
                 }
             }
-            if (old.addr != UNDEF) {
+            if (old.addr != UNDEF && f->jw) {
+                const u8* p = jdUnpack(*this, old, c->data);
+                if (p != c->data.data()) {
+                    c->data.assign(p, p + cbytes);
+                }
+            } else if (old.addr != UNDEF) {
                 Bytes raw;
                 const u8* p = f->view(old.addr, (size_t)old.size, raw);
                 c->data.assign(p, p + old.size);
@@ -1903,6 +1946,9 @@ void Dataset::flush() {
         return;
     }
     File* f = node->f;
+    if (f->jw) {
+        return;                     // the document's writer lists the chunks
+    }
     if (st.idx == 2) {
         idirty = false;
         return;
@@ -1974,6 +2020,12 @@ void Dataset::fillOutside(const std::vector<u64>& nd) {
 }
 
 void Dataset::extend(const std::vector<u64>& nd) {
+    if (node->jd) {
+        if (nd == space.dims) {
+            return;
+        }
+        jdAdopt(*this);
+    }
     if (nd.size() != space.dims.size()) {
         fail("rank mismatch in extent change");
     }
@@ -2051,8 +2103,26 @@ u64 Dataset::storageSize() {
 }
 
 /* ---------------------------------------------------------------- creation */
+void describe(Dataset& d) {
+    Node& n = *d.node;
+    Shape s = d.space;
+    s.sel = SEL_ALL;
+    Wr t;
+    encodeType(t, *d.ftype);
+    n.add(M_SPACE, encodeShape(s));
+    n.add(M_DTYPE, t.b, 1);
+    n.add(M_FILL, encodeFill(d.alloct, d.fillt, !d.fill.empty(), d.fill, false), 1);
+    n.add(M_LAYOUT, encodeLayout(d.st));
+    if (!d.filters.empty()) {
+        n.add(M_FILTER, encodeFilters(d.filters));
+    }
+}
+
 DatasetP createDataset(File* f, const TypeP& mtype, const Shape& sp, const DCreate& opt, NodeP& out) {
     TypeP ft = fileLayout(mtype);
+    if (f->jw) {
+        ft = jdStorage(ft);
+    }
     int r = sp.rank();
     bool unlim = false;
     for (int d = 0; d < r; d++)
@@ -2060,6 +2130,9 @@ DatasetP createDataset(File* f, const TypeP& mtype, const Shape& sp, const DCrea
             unlim = true;
         }
     int layout = opt.layout;
+    if (layout == 3 && f->jw) {
+        fail("a JData file cannot hold a virtual dataset");
+    }
     if (layout == 3 && !opt.filters.empty()) {
         fail("virtual datasets cannot have filters");
     }
@@ -2150,19 +2223,24 @@ DatasetP createDataset(File* f, const TypeP& mtype, const Shape& sp, const DCrea
         nelem *= st.cdims[d];
     }
     for (size_t i = 0; i < filters.size(); i++) {
-        if (!(filters[i].flags & 1) && !filterAvail(filters[i].id)) {
+        if (!(filters[i].flags & 1) && !f->jw && !filterAvail(filters[i].id)) {
             fail("filter %u (%s) is not available", filters[i].id, filterName(filters[i]));
         }
         if (!opt.rawfilters) {
             filterParams(filters[i], *ft, nelem, fill);
         }
     }
+    if (f->jw) {
+        filters = jdFilters(filters, *ft);
+    }
     if (layout == 0 && hasfill)
         for (u64 i = 0; i < sp.npoints(); i++) {
             memcpy(&st.inl[(size_t)(i * ft->size)], fill.data(), ft->size);
         }
     if (layout == 1) {
-        if (total) {
+        if (total && f->jw) {
+            st.size = total;            // its place comes with the first write
+        } else if (total) {
             st.addr = f->alloc(total);
             st.size = total;
             if (hasfill) {
@@ -2181,7 +2259,7 @@ DatasetP createDataset(File* f, const TypeP& mtype, const Shape& sp, const DCrea
     Wr tw;
     Bytes tb;
     u8 tfl = 1;
-    if (mtype->named != UNDEF && mtype->nfile == f) {
+    if (mtype->named != UNDEF && mtype->nfile == f && !f->jw) {
         Wr w;
         w.u1(3);
         w.u1(2);

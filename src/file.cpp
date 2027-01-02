@@ -8,13 +8,17 @@
 #include <cstdarg>
 #include <cstdio>
 #include <algorithm>
+#include <cerrno>
+#include <climits>
 #include <fcntl.h>
 #include <sys/stat.h>
 /* Windows has no mmap, and Emscripten's copies the file: a later write would not be seen through it */
-#if defined(_WIN32) || defined(__EMSCRIPTEN__)
-    #define NEOH5_NO_MAPS 1
-#else
-    #define NEOH5_NO_MAPS 0
+#ifndef NEOH5_NO_MAPS
+    #if defined(_WIN32) || defined(__EMSCRIPTEN__)
+        #define NEOH5_NO_MAPS 1
+    #else
+        #define NEOH5_NO_MAPS 0
+    #endif
 #endif
 
 #ifdef _WIN32
@@ -242,6 +246,12 @@ void File::read(u64 a, void* buf, size_t n) {
     if (n == 0) {
         return;                     // nothing to read (buf may be null)
     }
+    if (jw) {
+        if (const u8* p = jdMem(this, a, n)) {
+            memcpy(buf, p, n);
+            return;
+        }
+    }
     u64 abs = base + a;
     if (map && n <= mapsz && abs <= mapsz - n) {   /* (no wrap-around for corrupt sizes) */
         memcpy(buf, map + abs, n);
@@ -266,7 +276,7 @@ void File::cover(u64 a, u64 n) {
     // kept until close, as views into it may still be in use. Not thread-safe: call it before
     // reading from several threads.
     u64 abs = base + a;
-    if (map && n <= mapsz && abs <= mapsz - n) {
+    if ((map && n <= mapsz && abs <= mapsz - n) || (jw && jdMem(this, a, n))) {
         return;
     }
     flushTail();
@@ -291,6 +301,11 @@ const u8* File::view(u64 a, size_t n, Bytes& tmp) {
     if (a == UNDEF) {
         fail("access to undefined address");
     }
+    if (jw) {
+        if (const u8* p = jdMem(this, a, n)) {
+            return p;
+        }
+    }
     u64 abs = base + a;
     if (map && n <= mapsz && abs <= mapsz - n) {   /* (no wrap-around for corrupt sizes) */
         return map + abs;
@@ -308,6 +323,12 @@ void File::write(u64 a, const void* buf, size_t n, bool meta) {
     }
     if (!n) {
         return;
+    }
+    if (jw) {
+        if (u8* p = jdMem(this, a, n, true)) {
+            memcpy(p, buf, n);
+            return;
+        }
     }
     const u64 abs = base + a;
     {
@@ -348,6 +369,11 @@ void File::flushTail() {
 /* Writing through a map lets several threads copy at once, which write calls to one file do not.
  * Space must be certain first: a full disk is an error for a write call, but a signal for a map. */
 u8* File::mapOut(u64 a, u64 n) {
+    if (jw) {
+        if (u8* p = jdMem(this, a, n, true)) {
+            return p;
+        }
+    }
 #ifdef __linux__
     const u64 abs = base + a, page = (u64)sysconf(_SC_PAGESIZE), lo = abs / page * page;
     struct statfs fs;
@@ -378,6 +404,9 @@ u8* File::mapOut(u64 a, u64 n) {
 #endif
 }
 void File::unmapOut(u8* p, u64 a, u64 n) {
+    if (jw && jdMem(this, a, n)) {
+        return;
+    }
 #ifdef __linux__
     const u64 page = (u64)sysconf(_SC_PAGESIZE), head = (base + a) % page;
     munmap(p - head, (size_t)(n + head));
@@ -388,6 +417,10 @@ void File::unmapOut(u8* p, u64 a, u64 n) {
 #endif
 }
 void File::release(u64 a, u64 n) {
+    if (jw) {
+        jdFree(this, a);
+        return;
+    }
     if (a + n == eof) {
         eof = a;                    // the last place in the file
         shrunk = true;
@@ -398,6 +431,9 @@ void File::release(u64 a, u64 n) {
     }
 }
 u64 File::alloc(u64 n, u64 align) {
+    if (jw) {
+        return jdAlloc(this, n);
+    }
     if (align == 8 && !spare.empty() && n >= 64) {
         // a place that is not much too large
         auto it = spare.lower_bound(n);
@@ -481,7 +517,7 @@ FileP File::open(const std::string& p, bool rw) {
     mapFile(f.get());
     if (!isHDF5(p) && jdOpen(f.get())) {
         if (rw) {
-            fail("'%s' is a JData file, which can only be read so far", p.c_str());
+            jdEdit(f.get());
         }
         return f;
     }
@@ -599,8 +635,13 @@ FileP File::create(const std::string& p, bool excl, u64 userblock) {
     if (f->fd < 0) {
         fail("cannot create file '%s'", p.c_str());
     }
-    f->sbver = 2;
     f->so = f->sl = 8;
+    if (jdName(p)) {
+        f->userblock = 0;
+        jdCreate(f.get());
+        return f;
+    }
+    f->sbver = 2;
     f->base = f->sbpos = f->userblock = userblock;
     f->eof = 48;                 // superblock v2 size
     f->sbdirty = true;
@@ -647,8 +688,12 @@ void File::writeSuper() {
     sbdirty = false;
 }
 
-void File::flush() {
+void File::flush(bool closing) {
     if (!rw) {
+        return;
+    }
+    if (jw) {
+        jdFlush(this, closing);
         return;
     }
     for (auto it = dsets.begin(); it != dsets.end(); ++it) {
@@ -662,8 +707,12 @@ void File::flush() {
     }
     writeSuper();
     flushTail();
+    fitSize();
+}
+
+void File::fitSize() {
     const u64 size = diskSize();
-    if (size < base + eof || (shrunk && size > base + eof)) {
+    if (size < base + eof || ((shrunk || jw) && size > base + eof)) {
 #ifdef _WIN32
         _chsize_s(fd, (long long)(base + eof));
 #else
@@ -679,8 +728,14 @@ void File::close() {
         return;
     }
     std::string err;
+    if (unnamed) {                  // it did not replace another
+        rw = false;
+#if !NEOH5_NO_MAPS
+        ::unlink(path.c_str());
+#endif
+    }
     try {
-        flush();
+        flush(true);
     } catch (std::exception& e) {
         err = e.what();
     }
@@ -704,6 +759,62 @@ void File::close() {
     if (!err.empty()) {
         throw Error(err);
     }
+}
+
+FileP File::beside() {
+#if NEOH5_NO_MAPS
+    return FileP();                 // a file that is open cannot be replaced, or its data are in memory
+#else
+    char real[PATH_MAX];            // the file itself, not a link to it
+    if (!realpath(path.c_str(), real)) {
+        return FileP();
+    }
+    struct stat st;
+    FileP t(new File());
+    for (int k = 0; k < 100 && t->fd < 0; k++) {
+        t->path = std::string(real) + ".new" + std::to_string((long long)getpid()) + "-" + std::to_string(k);
+        t->fd = ::open(t->path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+        if (t->fd < 0 && errno != EEXIST) {
+            return FileP();
+        }
+    }
+    if (t->fd < 0) {
+        return FileP();
+    }
+    if (!fstat(fd, &st) && fchmod(t->fd, st.st_mode & 07777)) {
+        ::unlink(t->path.c_str());
+        return FileP();
+    }
+    t->rw = true;
+    t->unnamed = true;
+    return t;
+#endif
+}
+void File::takeName(File& o) {
+#if !NEOH5_NO_MAPS
+    char real[PATH_MAX];
+    if (!realpath(path.c_str(), real) || ::rename(o.path.c_str(), real)) {
+        fail("cannot replace '%s'", path.c_str());
+    }
+    o.unnamed = false;
+    o.rw = false;
+#else
+    (void)o;
+#endif
+}
+void File::adopt(File& o) {
+    std::swap(fd, o.fd);
+    std::swap(tailat, o.tailat);
+    if (map) {                      // what was read through it may still be in use
+        oldmaps.emplace_back(map, mapsz);
+    }
+    map = nullptr;
+    mapsz = 0;
+}
+void File::put(u64 a, const void* buf, size_t n) {
+    std::lock_guard<std::mutex> lk(tmtx);
+    pwriteAll(fd, buf, n, base + a);
+    tailat = std::max(tailat == UNDEF ? 0 : tailat, base + a + n);
 }
 
 /* ---------------------------------------------------------------- object headers */
@@ -901,6 +1012,14 @@ NodeP File::node(u64 addr) {
 NodeP File::newNode(size_t reserve) {
     if (!rw) {
         fail("file is read-only");
+    }
+    if (jw) {
+        const u64 id = jdNewId(this);
+        NodeP n(new Node(this, id));
+        n->dirty = true;
+        n->fresh = true;
+        nodes[id] = n;
+        return n;
     }
     size_t c0 = reserve < 40 ? 40 : reserve;
     int code = c0 < 256 ? 0 : (c0 < 65536 ? 1 : 2);
@@ -1114,10 +1233,9 @@ void File::gref(u64 col, u32 idx, HeapRef& o) {
     if (o.col != col || !o.hold) {
         o.hold.reset();
         o.col = col;
-        if (jd) {
-            o.own = jdHeap(this, col, idx);
-            o.p = o.own.data();
-            o.n = o.own.size();
+        if (jd || jw) {
+            o.p = jdHeap(this, col, idx, o.own);
+            o.n = idx;
             return;
         }
         std::lock_guard<std::mutex> lk(gmtx);
@@ -1162,6 +1280,11 @@ Bytes File::gget(u64 col, u32 idx) {
 
 void File::gput(const u8* data, size_t n, u64& col, u32& idx) {
     std::lock_guard<std::mutex> lk(gmtx);
+    if (jw) {
+        col = jdText(this, data, n);
+        idx = (u32)n;
+        return;
+    }
     size_t need = 8 + sl + (n + 7) / 8 * 8;
     if (gcol == UNDEF || gused + need > gbuf.size() || gnext == 0xffff) {
         if (gcol != UNDEF) {

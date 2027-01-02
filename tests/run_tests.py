@@ -214,7 +214,7 @@ def jdata():
     python("JData files", "test_jdata.py", d)
     if not build(os.path.join(here, "jdata_test.c"), os.path.join(d, "jdata" + exe)):
         return
-    rc, text = call([os.path.join(d, "jdata" + exe), "api.pmat", "copy.h5"], d)
+    rc, text = call([os.path.join(d, "jdata" + exe), "api.pmat", "copy.h5", "new.pmat", "back.h5"], d)
     report("JData files through the HDF5 API", rc == 0, text if rc else "")
     if rc:
         return
@@ -226,6 +226,14 @@ def jdata():
                 and c["text"].asstr()[()] == "h\u00e9" and list(c["words"].asstr()) == ["a", "bcd"] and c["yes"][()] and c["link"][1, 1] == 8
                 and c["rec"]["id"].tolist() == [1, 2] and c["rec"]["name"].tolist() == [b"ab", b"c"])
     report("a JData file copied to HDF5, read by libhdf5", good)
+    with h5py.File(os.path.join(d, "back.h5"), "r") as h:
+        c = h["c"]
+        good = (c["plain"].shape == (6, 6) and c["plain"].maxshape == (None, 6) and c["plain"].chunks == (2, 4) and c["plain"].compression is None
+                and c["plain"][2].tolist() == [100, 101, 102, 103, 16, 17] and np.array_equal(c["plain"][:5], c["packed"][()])
+                and c["packed"].compression == "gzip" and c["plain"].fillvalue == -3 and np.array_equal(c["tiles2"][()], x)
+                and c["tiles2"].compression == "gzip" and "holes" not in c["c"] and c["c/rows"].attrs["unit"] == "mm"
+                and list(c["c/words"].asstr()) == ["a", "bcd"] and c["c/rec"]["id"].tolist() == [1, 2])
+    report("a JData file written through the HDF5 API, copied to HDF5, read by libhdf5", good)
 
 
 def codec():
@@ -304,6 +312,7 @@ def damage():
 jobs = [corpus,
         lambda: python("write: NeoH5 files read by libhdf5", "test_write.py", os.path.join(work, "w")),
         lambda: python("chunks kept in memory", "test_cache.py", os.path.join(work, "c")),
+        lambda: python("JData files written and changed", "test_jdwrite.py", os.path.join(work, "jw")),
         lambda: python("features beyond the corpus", "test_features.py", os.path.join(work, "f")),
         lambda: python("old forms, damaged chunks, limits", "test_formats.py", os.path.join(work, "o")),
         compat, lambda: api("values"), lambda: api("objects"), lambda: api("convert"), identifiers, native, codec, jdata, damage]

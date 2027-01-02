@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Random partial writes, reads, new extents, flushes and reopens of chunked datasets, compared with
-NumPy arrays that get the same changes, and at the end with what libhdf5 reads. The memory for decoded
-chunks is small in most rounds, so chunks leave it and come back. usage: test_cache.py workdir [seeds]"""
+NumPy arrays that get the same changes, and with what libhdf5 reads; the same again in a JData document
+(.pmat), read from a copy of the file. The memory for decoded chunks is small in most rounds, so chunks
+leave it and come back. usage: test_cache.py workdir [seeds [first]]"""
 import os
+import shutil
 import sys
 import numpy as np
 import h5py
@@ -11,7 +13,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import neoh5  # noqa: E402
 
 work = sys.argv[1] if len(sys.argv) > 1 else "/tmp/neoh5_cache"
-seeds = range(int(sys.argv[2])) if len(sys.argv) > 2 else range(40)
+first = int(sys.argv[3]) if len(sys.argv) > 3 else 0
+seeds = range(first, first + int(sys.argv[2])) if len(sys.argv) > 2 else range(40)
 os.makedirs(work, exist_ok=True)
 fails = 0
 
@@ -27,9 +30,30 @@ def part(rng, shape):
     return tuple(s)
 
 
-def one(seed):
+class Other:
+    """a file, read without what this process has of it in memory"""
+
+    def __init__(self, path):
+        self.copy = None
+        if path.endswith(".h5"):
+            self.f = h5py.File(path, "r")
+        else:
+            self.copy = path + ".copy"
+            shutil.copyfile(path, self.copy)
+            self.f = neoh5.File(self.copy, "r")
+
+    def __enter__(self):
+        return self.f
+
+    def __exit__(self, *_):
+        self.f.close()
+        if self.copy:
+            os.remove(self.copy)
+
+
+def one(seed, ext):
     rng = np.random.default_rng(seed)
-    path = os.path.join(work, "c%d.h5" % seed)
+    path = os.path.join(work, "c%d.%s" % (seed, ext))
     neoh5.lib.nh5_set_cache(int(rng.choice([0, 3000, 20000, 64 << 20])))
     sets = {}
     f = neoh5.File(path, "w")
@@ -67,7 +91,7 @@ def one(seed):
             sets[name][0] = b
         elif what < 0.95:
             f.flush()
-            with h5py.File(path, "r") as h:          # a flushed file is complete
+            with Other(path) as h:                   # a flushed file is complete
                 for n, e in sets.items():
                     if not np.array_equal(h[n][...], e[0]):
                         return "step %d: %s after a flush" % (step, n)
@@ -75,7 +99,7 @@ def one(seed):
             f.close()
             f = neoh5.File(path, "r+")
     f.close()
-    with h5py.File(path, "r") as h, neoh5.File(path, "r") as g:
+    with Other(path) as h, neoh5.File(path, "r") as g:
         for n, e in sets.items():
             if not np.array_equal(h[n][...], e[0]) or not np.array_equal(g[n][...], e[0]):
                 return "%s at the end" % n
@@ -84,34 +108,36 @@ def one(seed):
 
 
 for seed in seeds:
-    try:
-        r = one(seed)
-    except Exception as e:  # noqa: BLE001
-        r = "%s: %s" % (type(e).__name__, e)
-    if r:
-        fails += 1
-        print("  seed %d FAIL: %s" % (seed, r))
+    for ext in ("h5", "pmat"):
+        try:
+            r = one(seed, ext)
+        except Exception as e:  # noqa: BLE001
+            r = "%s: %s" % (type(e).__name__, e)
+        if r:
+            fails += 1
+            print("  seed %d %s FAIL: %s" % (seed, ext, r))
 neoh5.lib.nh5_set_cache(64 << 20)
 
 # large arrays are written through a map of the file
-path = os.path.join(work, "large.h5")
 x = np.arange(1_500_000, dtype="f8").reshape(1500, 1000)
-with neoh5.File(path, "w") as f:
-    f.create_dataset("plain", data=x)
-    f.create_dataset("swapped", data=x.astype(">f8"))
-    f.create_dataset("chunks", data=x, chunks=(70, 90))
-    d = f.create_dataset("rows", shape=(0, 1000), dtype="f8", chunks=(40, 1000), maxshape=(None, 1000))
-    for k in range(0, 1500, 7):
-        d.resize((min(k + 7, 1500), 1000))
-        d[k:k + 7] = x[k:k + 7]
-size = os.path.getsize(path)
-with h5py.File(path, "r") as h, neoh5.File(path, "r") as g:
-    for n in h:
-        if not np.array_equal(h[n][...], x) or not np.array_equal(g[n][...], x):
-            fails += 1
-            print("  %s FAIL" % n)
-if size > 4 * x.nbytes * 1.06:
-    fails += 1
-    print("  FAIL: the file has %d bytes" % size)
+for ext in ("h5", "pmat"):
+    path = os.path.join(work, "large." + ext)
+    with neoh5.File(path, "w") as f:
+        f.create_dataset("plain", data=x)
+        f.create_dataset("swapped", data=x.astype(">f8"))
+        f.create_dataset("chunks", data=x, chunks=(70, 90))
+        d = f.create_dataset("rows", shape=(0, 1000), dtype="f8", chunks=(40, 1000), maxshape=(None, 1000))
+        for k in range(0, 1500, 7):
+            d.resize((min(k + 7, 1500), 1000))
+            d[k:k + 7] = x[k:k + 7]
+    size = os.path.getsize(path)
+    with Other(path) as h, neoh5.File(path, "r") as g:
+        for n in ("plain", "swapped", "chunks", "rows"):
+            if not np.array_equal(h[n][...], x) or not np.array_equal(g[n][...], x):
+                fails += 1
+                print("  %s FAIL" % n)
+    if size > 4 * x.nbytes * 1.06:
+        fails += 1
+        print("  FAIL: the file has %d bytes" % size)
 print("chunk memory: %d failures" % fails)
 sys.exit(1 if fails else 0)

@@ -1181,6 +1181,48 @@ static std::vector<std::pair<std::vector<u64>, Chunk> > chunkList(Dataset& d) {
     std::vector<std::pair<std::vector<u64>, Chunk> > v(d.chunks.begin(), d.chunks.end());
     return v;
 }
+static bool inDocument(const Dataset& d) {
+    return d.node->jd || d.node->f->jw;
+}
+/* A JData document clips the chunks at the edges, and has its own compression. This says of a chunk
+ * what HDF5 would: uncompressed chunks are whole. */
+static void chunkFacts(Dataset& d, const Chunk& c, unsigned* mask, haddr_t* addr, hsize_t* size) {
+    const bool doc = inDocument(d);
+    if (mask) {
+        *mask = doc ? 0 : c.mask;
+    }
+    if (addr) {
+        *addr = c.addr;
+    }
+    if (size) {
+        *size = doc && d.filters.empty() ? d.chunkBytes() : c.size;
+    }
+}
+/* the part of a chunk in the dataset, and where it is in a buffer with the whole chunk */
+static bool chunkPart(const Dataset& d, const std::vector<u64>& sc, Shape& fs, Shape& ms) {
+    Slab a, b;
+    a.op = b.op = OP_SET;
+    for (size_t i = 0; i < sc.size(); i++) {
+        const u64 lo = sc[i] * d.st.cdims[i];
+        if (lo >= d.space.dims[i]) {
+            return false;
+        }
+        a.start.push_back(lo);
+        b.start.push_back(0);
+        a.count.push_back(std::min(d.st.cdims[i], d.space.dims[i] - lo));
+        a.stride.push_back(1);
+        a.block.push_back(1);
+    }
+    b.count = a.count;
+    b.stride = a.stride;
+    b.block = a.block;
+    fs = extentOf(d.space);
+    ms.dims = ms.maxdims = d.st.cdims;
+    fs.sel = ms.sel = SEL_HYPER;
+    fs.slabs.assign(1, a);
+    ms.slabs.assign(1, b);
+    return true;
+}
 herr_t H5Dget_num_chunks(hid_t did, hid_t, hsize_t* n) {
     H5_TRY
     *n = chunkList(*ent(did, NH5_DATASET)->ds).size();
@@ -1199,15 +1241,7 @@ herr_t H5Dget_chunk_info(hid_t did, hid_t, hsize_t idx, hsize_t* off, unsigned* 
         for (size_t i = 0; i < c.first.size(); i++) {
             off[i] = c.first[i] * d.st.cdims[i];
         }
-    if (mask) {
-        *mask = c.second.mask;
-    }
-    if (addr) {
-        *addr = c.second.addr;
-    }
-    if (size) {
-        *size = c.second.size;
-    }
+    chunkFacts(d, c.second, mask, addr, size);
     return 0;
     H5_END(-1)
 }
@@ -1235,15 +1269,7 @@ herr_t H5Dget_chunk_info_by_coord(hid_t did, const hsize_t* off, unsigned* mask,
         }
         return 0;
     }
-    if (mask) {
-        *mask = it->second.mask;
-    }
-    if (addr) {
-        *addr = it->second.addr;
-    }
-    if (size) {
-        *size = it->second.size;
-    }
+    chunkFacts(d, it->second, mask, addr, size);
     return 0;
     H5_END(-1)
 }
@@ -1272,8 +1298,21 @@ herr_t H5Dread_chunk(hid_t did, hid_t, const hsize_t* off, uint32_t* filters, vo
     if (it == d.chunks.end()) {
         fail("chunk is not allocated");
     }
-    if (d.node->jd) {
-        fail("the chunks of a JData file are not stored as in HDF5");
+    if (inDocument(d)) {
+        Shape fs, ms;
+        if (!d.filters.empty() || d.ftype->hasvlen() || !chunkPart(d, it->first, fs, ms)) {
+            fail("the compressed chunks of a JData file are not stored as in HDF5");
+        }
+        const size_t es = d.ftype->size, n = (size_t)d.chunkBytes();
+        memset(buf, 0, n);
+        for (size_t i = 0; d.fill.size() == es && i < n; i += es) {      // beyond the edges
+            memcpy((u8*)buf + i, d.fill.data(), es);
+        }
+        d.read(*d.ftype, fs, ms, buf);
+        if (filters) {
+            *filters = 0;
+        }
+        return 0;
     }
     e->file->read(it->second.addr, buf, (size_t)it->second.size);
     if (filters) {
@@ -1291,6 +1330,17 @@ herr_t H5Dwrite_chunk(hid_t did, hid_t, uint32_t filters, const hsize_t* off, si
         fail("file is read-only");
     }
     std::vector<u64> sc = scaledOf(d, off);
+    if (inDocument(d)) {
+        Shape fs, ms;
+        if (!d.filters.empty() || d.ftype->hasvlen()) {
+            fail("the compressed chunks of a JData file are not stored as in HDF5");
+        }
+        if (n != d.chunkBytes() || !chunkPart(d, sc, fs, ms)) {
+            fail("the chunk has the wrong size or place");
+        }
+        d.write(*d.ftype, fs, ms, buf);
+        return 0;
+    }
     Chunk c;
     auto it = d.chunks.find(sc);
     if (it != d.chunks.end() && it->second.size >= n && d.st.idx != 1) {
@@ -2345,6 +2395,9 @@ static herr_t commitType(hid_t loc, const char* name, hid_t tid, bool parents, i
         e = &locOf(loc, f, n);
     }
     TypeP t = typeOf(tid);
+    if (f->jw) {
+        fail("a JData file cannot hold named types");
+    }
     if (t->named != UNDEF) {
         fail("datatype is already committed");
     }
@@ -3345,14 +3398,21 @@ static NodeP copyNode(File* sf, NodeP src, File* df, unsigned flags, std::map<u6
         case N_DATASET: {
             DatasetP d = datasetOf(sf, src);
             DCreate opt;
-            const bool raw = !d->node->jd;               // else chunks are not as HDF5 stores them
-            if (raw || d->node->jd->chunked) {
+            const bool doc = inDocument(*d), raw = !doc && !df->jw;     // raw: both store chunks the same way
+            if (!d->node->jd || d->node->jd->chunked) {
                 opt.layout = d->st.cls;
                 opt.chunk = d->st.cdims;
             }
             for (size_t i = 0; i < d->filters.size(); i++) {
-                if (raw || filterAvail(d->filters[i].id)) {
-                    opt.filters.push_back(d->filters[i]);
+                Filter z = d->filters[i];
+                if (doc && !df->jw && z.id == 32015) {      // what every HDF5 library can read
+                    const u32 level = z.cd.empty() ? 3 : z.cd[0];
+                    z.id = 1;
+                    z.name = "deflate";
+                    z.cd.assign(1, level <= 1 ? 3 : level <= 3 ? 6 : 9);
+                }
+                if (raw || df->jw || filterAvail(z.id)) {
+                    opt.filters.push_back(z);
                 }
             }
             opt.rawfilters = true;
@@ -3402,6 +3462,9 @@ static NodeP copyNode(File* sf, NodeP src, File* df, unsigned flags, std::map<u6
             break;
         }
         case N_TYPE: {
+            if (df->jw) {
+                fail("a JData file cannot hold named types");
+            }
             Msg* m = src->find(M_DTYPE);
             out = df->newNode(m->data.size() + 64);
             out->add(M_DTYPE, m->data, m->flags);

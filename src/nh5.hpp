@@ -392,8 +392,9 @@ struct Link {
     u8 cset = 0;
 };
 
-struct JFile;                   // a JData document, and an array in one: jdata.hpp
+struct JFile;                   // a JData document, an array in one, and one being written: jdata.hpp
 struct JArray;
+struct JWriter;
 
 struct Node {
     File* f;
@@ -436,6 +437,8 @@ std::vector<Link> listLinks(Node& g);                     // name order
 bool findLink(Node& g, const std::string& name, Link& out);
 void addLink(Node& g, const Link& l);
 bool delLink(Node& g, const std::string& name);
+std::vector<Link> storedLinks(Node& g);                   // as they are stored: in the order of creation, if that is known
+void setLinks(Node& g, const std::vector<Link>& v);       // all links of a new group that tracks their order
 void makeGroup(Node& n, int order = 0);                   // init a new-style group; order: of links, 1 tracked, 2 indexed
 
 /* attributes */
@@ -461,7 +464,8 @@ struct Filter {
 
 struct Chunk {
     u64 addr = UNDEF, size = 0;
-    u32 mask = 0;
+    u32 mask = 0;               // (of a JData document: see jdPack)
+    std::vector<u64> ext;       // of a JData document: the elements stored, when fewer than a full chunk
 };
 
 /* a chunk as the filters have not seen it, kept in memory (dataset.cpp) */
@@ -559,6 +563,7 @@ struct DCreate {               // dataset creation options
 };
 Bytes encodeVirtual(File* f, const std::vector<VMap>& v, const Shape& sp);
 DatasetP datasetOf(File* f, const NodeP& n);              // opened once per file
+void describe(Dataset& d);                                // its header messages, from the fields above
 DatasetP createDataset(File* f, const TypeP& mtype, const Shape& sp, const DCreate& opt, NodeP& out);
 
 /* filters */
@@ -578,6 +583,9 @@ bool filterAvail(u16 id);
 void unfilter(const std::vector<Filter>& fl, u32 mask, Bytes& buf, size_t expect);
 void applyFilters(const std::vector<Filter>& fl, Bytes& buf, u32& mask, size_t esize);
 extern int g_nthreads;          // worker threads for chunk I/O (0 = auto)
+int nthreads();                 // that many, or as many as the machine has
+/* fn(0) ... fn(n-1) on up to nth threads; few jobs leave each of them several threads of its own */
+void pfor(size_t n, int nth, const std::function<void(size_t)>& fn);
 extern u64 g_cachebytes;        // decoded chunks in memory, for each file
 
 /* ---------------------------------------------------------------- file */
@@ -607,9 +615,11 @@ struct File : std::enable_shared_from_this<File> {
     Bytes tail;
     u64 tailat = UNDEF;           // absolute position of tail[0]; UNDEF: no write yet
     std::mutex tmtx;
+    bool unnamed = false;         // from beside(), and has not replaced a file yet
     bool shrunk = false;          // the last place was given up: the file gets shorter
     std::multimap<u64, u64> spare;   // places given up since the file was opened: size -> address
     std::shared_ptr<JFile> jd;    // a JData document, not an HDF5 file
+    std::shared_ptr<JWriter> jw;  // a JData document that can be changed, or is new (then jd is null)
     std::vector<std::pair<u32, u64> > shared;             // shared message table: (message types, heap)
 
     std::map<u64, NodeP> nodes;              // open/parsed object headers
@@ -643,8 +653,14 @@ struct File : std::enable_shared_from_this<File> {
     NodeP node(u64 addr);                    // parse (cached)
     NodeP newNode(size_t reserve);           // allocate a fresh v2 header
     void saveNode(Node& n);                  // serialize header
-    void flush();
+    void flush(bool closing = false);
     void close();
+    void fitSize();             // the file ends where the allocated space does
+    /* a new file that replaces this one (JData documents) */
+    std::shared_ptr<File> beside();     // open for writing, in the same folder; null: not possible
+    void takeName(File& o);     // o gets this file's name
+    void adopt(File& o);        // go on with the file that o has open, and give up this one's
+    void put(u64 a, const void* buf, size_t n);      // at once, whatever lies there
     /* global heap */
     Bytes gget(u64 col, u32 idx);
     /* the same without a copy, for many objects: p is valid as long as hold, or own, is */

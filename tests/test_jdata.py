@@ -404,7 +404,6 @@ def damaged():
             ("ctype", dict(note(x), _ArrayType_="logical", _ArrayIsComplex_=True, _ArrayData_=x), "complex")]:
         broken(name, v, word)
     p = file("ro", {"x": 1})
-    refused("writing", lambda: neoh5.File(p, "r+"), "only be read")
     check("is JData", neoh5.lib.nh5_is_jdata(p.encode()) == 1 and neoh5.lib.nh5_is_hdf5(p.encode()) == 0 and neoh5.lib.nh5_is_jdata(b"/no/such") == 0)
     # bytes changed at random: an error or other values, never a crash
     random.seed(5)
