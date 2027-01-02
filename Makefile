@@ -1,6 +1,7 @@
 # NeoH5 - build the library, tools and tests
 #   make            static + shared library and tools
 #   make test       run the test-suite (needs python3 + h5py + numpy)
+#   make test-limits  random tests of builds with small limits, with and without mapped files
 CXX      ?= g++
 CC       ?= gcc
 AR       ?= ar
@@ -48,6 +49,24 @@ bin/%: tools/%.c lib/libneoh5.a
 test: all
 	CC="$(CC)" CXX="$(CXX)" NEOH5_LINK="$(LDFLAGS) $(LIBS)" $(PYTHON) tests/run_tests.py
 
+# builds in which small arrays are stored as large ones are
+LIMITS = build/limits/libneoh5.so build/limits-nomaps/libneoh5.so
+SEEDS ?= 100
+build/limits/%.o: src/%.cpp $(wildcard src/*.hpp include/*.h src/jdai/*.hpp src/jdai/include/jdai/*.hpp)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -DNEOH5_SMALL_LIMITS -c $< -o $@
+build/limits-nomaps/%.o: src/%.cpp $(wildcard src/*.hpp include/*.h src/jdai/*.hpp src/jdai/include/jdai/*.hpp)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -DNEOH5_SMALL_LIMITS -DNEOH5_NO_MAPS=1 -c $< -o $@
+build/limits/libneoh5.so: $(SRC:src/%.cpp=build/limits/%.o) $(JDAI:src/%.cpp=build/limits/%.o)
+	$(CXX) -shared $(LDFLAGS) -o $@ $^ $(LIBS)
+build/limits-nomaps/libneoh5.so: $(SRC:src/%.cpp=build/limits-nomaps/%.o) $(JDAI:src/%.cpp=build/limits-nomaps/%.o)
+	$(CXX) -shared $(LDFLAGS) -o $@ $^ $(LIBS)
+test-limits: $(LIMITS:%=%.test)
+build/%.so.test: build/%.so
+	NEOH5_LIB=$< $(PYTHON) tests/test_jdwrite.py $(dir $<)work $(SEEDS)
+	NEOH5_LIB=$< $(PYTHON) tests/test_cache.py $(dir $<)work $(SEEDS)
+
 clean:
 	rm -rf build lib bin
 
@@ -63,4 +82,4 @@ pretty:
 	    --add-brackets --convert-tabs --keep-one-line-statements --keep-one-line-blocks --lineend=linux \
 	    --preserve-date --suffix=none --formatted $(PRETTYSRC)
 
-.PHONY: all test clean pretty
+.PHONY: all test test-limits clean pretty

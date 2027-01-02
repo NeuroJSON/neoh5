@@ -76,7 +76,10 @@ def text(v):
 
 def same(u, v):
     u, v = text(u), text(v)
-    return u.shape == v.shape and np.array_equal(u, v) and u.dtype.newbyteorder("=") == v.dtype.newbyteorder("=")
+    t = u.dtype.newbyteorder("=")
+    if u.shape != v.shape or t != v.dtype.newbyteorder("="):
+        return False
+    return np.array_equal(u, v) or (not t.hasobject and u.astype(t).tobytes() == v.astype(t).tobytes())     # (NaN)
 
 
 def compare(p, q):

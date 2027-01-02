@@ -3409,7 +3409,7 @@ static NodeP copyNode(File* sf, NodeP src, File* df, unsigned flags, std::map<u6
                     const u32 level = z.cd.empty() ? 3 : z.cd[0];
                     z.id = 1;
                     z.name = "deflate";
-                    z.cd.assign(1, level <= 1 ? 3 : level <= 3 ? 6 : 9);
+                    z.cd.assign(1, level <= 3 ? 2 : level <= 5 ? 6 : 9);
                 }
                 if (raw || df->jw || filterAvail(z.id)) {
                     opt.filters.push_back(z);

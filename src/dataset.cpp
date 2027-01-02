@@ -1129,7 +1129,7 @@ struct Piece {
 };
 
 /* a range of the file to copy into from several threads (p is null: write calls do as well) */
-static const u64 MAP_BYTES = 8u << 20;
+static const u64 MAP_BYTES = LIMIT(8u << 20, 512);
 struct OutMap {
     File* f;
     u64 a, n;
@@ -1232,36 +1232,45 @@ void Dataset::storeChunk(const std::vector<u64>& sc, Bytes& raw, std::mutex& m) 
 
 void Dataset::storeChunks(std::vector<std::pair<std::vector<u64>, std::shared_ptr<Cached> > >& v) {
     std::mutex m;
-    if (filters.empty() && v.size() > 1 && st.idx != 2 && !node->f->jw) {
+    File* const f = node->f;
+    if (filters.empty() && v.size() > 1 && st.idx != 2) {
         // new chunks that are stored as they are: side by side, copied from several threads
-        const u64 size = v[0].second->data.size(), step = (size + 7) / 8 * 8;
+        const u64 size = v[0].second->data.size(), head = f->jw ? 32 : 0, step = (size + head + 7) / 8 * 8;
         std::vector<size_t> add;
         for (size_t i = 0; i < v.size(); i++) {
-            if (!chunks.count(v[i].first)) {
+            if (!chunks.count(v[i].first) && (!f->jw || jdAsIs(*this, v[i].first))) {
                 add.push_back(i);
             }
         }
-        if (add.size() * step >= MAP_BYTES) {
-            const u64 at = node->f->alloc(add.size() * step);
-            OutMap out(node->f, at, add.size() * step, true);
+        if (add.size() * step >= MAP_BYTES && (!f->jw || jdInFile(f, add.size() * step))) {
+            auto last = chunks.lower_bound(v[add[0]].first);        // the chunk before these
+            const bool next = last != chunks.begin() && (--last)->second.addr + last->second.size + 8 > f->eof && last->second.addr < f->eof;
+            const u64 at = f->jw ? jdAlloc(f, add.size() * step, true, next) : f->alloc(add.size() * step);
+            OutMap out(f, at, add.size() * step, true);
             for (size_t i = 0; i < add.size(); i++) {
                 Chunk c;
-                c.addr = at + i * step;
+                c.addr = at + i * step + head;
                 c.size = size;
+                c.mask = f->jw ? 1 : 0;
                 chunks[v[add[i]].first] = c;
             }
             idirty = true;
             if (out.p) {
                 pfor(add.size(), nthreads(), [&](size_t i) {
-                    memcpy(out.p + i * step, v[add[i]].second->data.data(), (size_t)size);
+                    memcpy(out.p + i * step + head, v[add[i]].second->data.data(), (size_t)size);
                     v[add[i]].second->dirty = false;
                 });
+            } else {
+                for (size_t i = 0; i < add.size(); i++) {
+                    f->write(at + i * step + head, v[add[i]].second->data.data(), (size_t)size);
+                    v[add[i]].second->dirty = false;
+                }
             }
         }
     }
-    const bool many = (!filters.empty() || node->f->jw) && v.size() > 1;
+    const bool many = (!filters.empty() || f->jw) && v.size() > 1;
     pfor(v.size(), many ? std::min<int>(nthreads(), (int)v.size()) : 1, [&](size_t i) {
-        if (filters.empty() && v[i].second->dirty && !node->f->jw) {
+        if (filters.empty() && v[i].second->dirty && (!f->jw || jdAsIs(*this, v[i].first))) {
             storeChunk(v[i].first, v[i].second->data, m);       // its bytes are only read
         } else if (v[i].second->dirty) {
             Bytes raw(v[i].second->data);
@@ -1833,7 +1842,8 @@ void Dataset::write(const Type& mt, const Shape& fsel, const Shape& msel, const 
     };
     // new chunks, complete and not filtered: one range of the file, filled from several threads
     const u64 head = f->jw ? 32 : 0, step = (cbytes + head + 7) / 8 * 8;     // head: of each array in a document
-    bool fresh = (!f->jw || (jdNumber(ft) && fs > 1)) && filters.empty() && !ft.hasvlen() && cache.empty() && st.idx != 2 && tasks.size() * step >= MAP_BYTES;
+    bool fresh = (!f->jw || (jdNumber(ft) && fs > 1)) && filters.empty() && !ft.hasvlen() && cache.empty() && st.idx != 2 && tasks.size() * step >= MAP_BYTES
+                 && (!f->jw || jdInFile(f, tasks.size() * step));
     for (size_t t = 0; fresh && t < tasks.size(); t++) {
         u64 got = 0;
         for (const Piece& p : *tp[t]) {

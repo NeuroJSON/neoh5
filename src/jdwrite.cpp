@@ -44,12 +44,15 @@ void jdEdit(File*) {
 u64 jdNewId(File*) {
     return 0;
 }
-u64 jdAlloc(File*, u64, bool) {
+u64 jdAlloc(File*, u64, bool, bool) {
     return UNDEF;
 }
 void jdFree(File*, u64) {}
 u8* jdMem(File*, u64, u64, bool) {
     return nullptr;
+}
+bool jdInFile(File*, u64) {
+    return false;
 }
 u64 jdText(File*, const u8*, size_t) {
     return 0;
@@ -66,6 +69,9 @@ bool jdNumber(const Type&) {
 void jdCheckAttr(Node&, const Attr&) {}
 std::vector<Filter> jdFilters(const std::vector<Filter>& v, const Type&) {
     return v;
+}
+bool jdAsIs(const Dataset&, const std::vector<u64>&) {
+    return false;
 }
 void jdPack(const Dataset&, const std::vector<u64>&, Bytes&, Chunk&) {}
 const u8* jdUnpack(const Dataset&, const Chunk&, Bytes& tmp) {
@@ -99,10 +105,10 @@ namespace nh5 {
 
 static const int kSlotBits = 24;                    // of an address in memory: the place in a slot
 static const u64 kSlot = 1ull << kSlotBits;
-static const u64 kOwn = 32768;                      // blocks from this size on are allocated one by one
-static const u64 kInFile = 8u << 20;                // arrays from this size on go to the file at once
-static const u64 kCopy = 4096;                      // smaller values are copied into the text around them
-static const u64 kLimit = 256u << 20;               // more than this in memory goes to the file
+static const u64 kOwn = LIMIT(32768, 256);                      // blocks from this size on are allocated one by one
+static const u64 kInFile = LIMIT(8u << 20, 512);                // arrays from this size on go to the file at once
+static const u64 kCopy = LIMIT(4096, 64);                      // smaller values are copied into the text around them
+static const u64 kLimit = LIMIT(256u << 20, 20000);               // more than this in memory goes to the file
 
 struct JWriter {
     struct Slot {
@@ -182,13 +188,16 @@ u64 jdNewId(File* f) {
     f->jw->changed = true;
     return JD_NODE + 16 * f->jw->nodes++;
 }
-u64 jdAlloc(File* f, u64 n, bool infile) {
+bool jdInFile(File* f, u64 n) {
+    return n >= kInFile && !f->jw->inmem;
+}
+u64 jdAlloc(File* f, u64 n, bool infile, bool next) {
     JWriter& w = *f->jw;
     std::lock_guard<std::mutex> lk(w.mtx);
     w.changed = true;
-    if (infile && n >= kInFile && !w.inmem) {
+    if (infile && jdInFile(f, n)) {
         // room for what the document has before this array: most likely, all that is new
-        const u64 gap = 4096 + w.newbytes + 64 * w.newnodes, a = (f->eof + gap + 63) / 64 * 64;
+        const u64 gap = next ? 0 : LIMIT(4096, 300) + w.newbytes + 64 * w.newnodes, a = (f->eof + gap + 63) / 64 * 64;
         w.newbytes = w.newnodes = 0;
         f->eof = a + n;
         return a;
@@ -432,6 +441,7 @@ void jdCheckAttr(Node& o, const Attr& a) {
             fail("in a JData file, lists of their own length cannot have attributes");
         }
     }
+    o.f->jw->newbytes += a.name.size() + a.data.size() + 64;
 }
 
 /* ---------------------------------------------------------------- chunks */
@@ -444,7 +454,7 @@ std::vector<Filter> jdFilters(const std::vector<Filter>& v, const Type& t) {
         }
         u32 level = 3;
         if (f.id == 1 && !f.cd.empty()) {
-            level = f.cd[0] <= 3 ? 1 : f.cd[0] <= 6 ? 3 : f.cd[0] <= 8 ? 6 : 9;
+            level = f.cd[0] <= 6 ? 3 : f.cd[0] <= 8 ? 6 : 9;
         } else if (f.id == 32015 && !f.cd.empty()) {
             level = std::min<u32>(19, std::max<u32>(1, f.cd[0]));
         }
@@ -480,6 +490,9 @@ u64 jdClip(const Dataset& d, const std::vector<u64>& sc, const u8* full, u8* out
     return numel(ext) * fs;
 }
 
+bool jdAsIs(const Dataset& d, const std::vector<u64>& sc) {
+    return d.filters.empty() && elemOf(*d.ftype) > 1 && kindOf(*d.ftype) != K_CPX && extentAt(d, sc) == d.st.cdims;
+}
 void jdPack(const Dataset& d, const std::vector<u64>& sc, Bytes& raw, Chunk& c) {
     const Type& t = *d.ftype;
     const size_t es = elemOf(t);
@@ -516,7 +529,7 @@ void jdPack(const Dataset& d, const std::vector<u64>& sc, Bytes& raw, Chunk& c) 
         po.nthread = 1;
         o = codec::zlib_compress(p, raw.size(), po);
     } else {
-        o = codec::zstd_compress(p, raw.size(), z && !z->cd.empty() ? (int)z->cd[0] : 1);
+        o = codec::zstd_compress(p, raw.size(), z && !z->cd.empty() ? (int)z->cd[0] : 1, shuffle ? raw.size() / es : 0);
     }
     if (es > 1 && o.size() >= raw.size()) {
         return;                                     // it did not get smaller
@@ -1435,10 +1448,12 @@ struct Emit {
             s = made(v);
         } else {
             s = memory(&d.st.addr, n);
-            if (!s.p && !(jdPlain(t) || k == K_ENUM) ) {
+            if (!s.p && !(jdPlain(t) || k == K_ENUM) ) {        // back to memory: its place may not stay
                 Bytes v((size_t)n);
                 f->read(s.at, v.data(), v.size());
-                s = made(v);
+                d.st.addr = jdAlloc(f, n);
+                f->write(d.st.addr, v.data(), v.size());
+                s = memory(&d.st.addr, n);
             } else if (!s.p && (n < kCopy || k == K_ENUM)) {
                 Bytes v((size_t)n);
                 f->read(s.at, v.data(), v.size());

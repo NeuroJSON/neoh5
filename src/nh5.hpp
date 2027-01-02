@@ -26,6 +26,13 @@
 #include <functional>
 #include <mutex>
 
+/* limits that decide how data are stored; with the small ones, random tests take the paths of large arrays */
+#ifdef NEOH5_SMALL_LIMITS
+    #define LIMIT(normal, small) (small)
+#else
+    #define LIMIT(normal, small) (normal)
+#endif
+
 namespace nh5 {
 
 struct GCol;

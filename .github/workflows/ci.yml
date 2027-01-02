@@ -58,6 +58,8 @@ jobs:
         run: make -j4 CXX="g++ -fsanitize=address,undefined" CC="gcc -fsanitize=address,undefined" OPT="-O1 -g"
       - name: Test
         run: make test CXX="g++ -fsanitize=address,undefined" CC="gcc -fsanitize=address,undefined" OPT="-O1 -g"
+      - name: Test with small limits
+        run: make -j4 test-limits
 
   macos:
     name: macOS

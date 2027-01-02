@@ -50,9 +50,11 @@ bool jdName(const std::string& path);               // a new file of this name i
 void jdCreate(File* f);
 void jdEdit(File* f);                               // after jdOpen
 u64 jdNewId(File* f);                               // the address of a new node
-u64 jdAlloc(File* f, u64 n, bool infile = false);   // infile: in the file, if it is large
+/* infile: in the file, if it is large; next: right after the last one, as the next part of an array */
+u64 jdAlloc(File* f, u64 n, bool infile = false, bool next = false);
 void jdFree(File* f, u64 a);
 u8* jdMem(File* f, u64 a, u64 n, bool change = false);      // null: in the file
+bool jdInFile(File* f, u64 n);                      // whether jdAlloc puts n bytes of numbers in the file
 u64 jdText(File* f, const u8* p, size_t n);         // a copy that stays until the file is closed
 TypeP jdStorage(const TypeP& t);                    // the type as it is stored; an error when it cannot be
 bool jdPlain(const Type& t);                        // stored as it is in memory
@@ -60,6 +62,7 @@ bool jdNumber(const Type& t);                       // one number
 void jdCheckAttr(Node& o, const Attr& a);           // an error when o cannot have it
 std::vector<Filter> jdFilters(const std::vector<Filter>& v, const Type& t);
 /* a chunk to and from its stored form. Chunk::mask: 0 compressed, 1 as it is */
+bool jdAsIs(const Dataset& d, const std::vector<u64>& sc);      // jdPack leaves this chunk alone
 void jdPack(const Dataset& d, const std::vector<u64>& sc, Bytes& raw, Chunk& c);
 const u8* jdUnpack(const Dataset& d, const Chunk& c, Bytes& tmp);
 /* the elements of a full chunk that lie within the dataset -> their bytes */
