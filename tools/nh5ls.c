@@ -4,7 +4,9 @@
 #include <string.h>
 #include "neoh5.h"
 
-static const char* cls[] = {"int", "float", "time", "string", "bits", "opaque", "record", "ref", "enum", "list", "array"};
+static const char* cls[] = {"int", "float", "time", "string", "bits", "opaque", "record", "ref", "enum", "list", "array",
+                            "complex"
+                           };
 
 static void attrs(nh5_t n, const char* ind) {
     int64_t na = nh5_nattrs(n);
