@@ -124,7 +124,7 @@ turns every element equal to it into NaN. HDF5's is only what unwritten elements
 | Stored as | Read a slice | Write a slice |
 |---|---|---|
 | tiles | jdai: only the tiles it meets | jdai: in the tile's slot, else a replacement record |
-| uncompressed | to add: copied from the mapped file | to add: written at its place |
+| uncompressed | copied from the mapped file | written at its place |
 | one compressed stream | the whole array is decoded, and kept while the file is open | the array is written again, in tiles if allowed |
 
 Datasets made here with chunks get an index and slack (1/16 of each chunk, at least 64 bytes).
@@ -139,48 +139,39 @@ Datasets made here with chunks get an index and slack (1/16 of each chunk, at le
 
 ### Growing (`H5Dset_extent`)
 
-*Measured:* `jdai::update` with a larger array works in place: it writes the whole array again as a
-replacement record. Many small appends would therefore each cost the whole array. Proposed for
-datasets with an unlimited slowest dimension, whose new tiles always come last in the list:
+Only the slowest dimension grows in place: its new tiles come last in the list.
 
-1. each chunk is a replacement record, and the list holds only stubs, with spare no-ops after them;
-2. growing appends the new chunks' records, adds their stubs in the spare room, and rewrites
-   `_ArraySize_`, `_ArrayZipSize_` and the index, which are written with fixed widths;
-3. when the spare room is used up, the list of stubs, which is short, moves and its room doubles.
+1. The first time, the annotation moves to a form that can grow: `_ArraySize_` and `_ArrayZipSize_` with fixed
+   widths, no `_ArrayChunkIndex_`, and spare no-ops at the end of the chunk list.
+2. Growing writes `null` chunks into the spare room and the new sizes. Writing data then puts each chunk in a
+   replacement record, and its stub in the slot.
+3. When the spare room is used up, the list moves and its room doubles.
 
-Growing another dimension changes the order of the tiles, so the list is written again. To settle:
-a stub names its record by counting roots, so opening walks them all unless the table lists them;
-and step 2 changes several places, so a crash between them needs an order of writes that is safe.
+Growing another dimension changes the order of the tiles, so the array is written again.
 
-## 7. What jdai needs
+## 7. Changes in place, in jdai
 
-*Measured*, in a file with a tiled array at `$.top` and the same one at `$.g.d`:
+Groups are the normal case in HDF5, so jdai changes values at any depth without writing the file again:
 
-| Change | Result |
-|---|---|
-| `$.top`, same shape or larger | in place |
-| `$.g.s`, a string of the same length | in place |
-| `$.g.s` longer, `$.g.d` larger, or a new member | the whole file is written again |
-| opening `$.g.d` for tiles | not found: the table lists only top-level members |
+- a value is found by its path from the closest one the table lists, and moves to a replacement record
+  when it outgrows its place; if its place is too small for a stub, the object around it moves;
+- a new member goes into room before the end of its object, which a writer can reserve;
+- a slice of an uncompressed array is read and written where it lies;
+- an array in tiles grows along its slowest dimension as described in section 6, with one difference: its
+  list keeps the chunks it had, and new ones get slots of 64 bytes that hold a small chunk or a stub.
 
-Groups are the normal case in HDF5, so these are added to jdai itself, for all its users:
+These are in jdai after 0.3.1. `tests/test_inplace.cpp` there compares changed files with a model; this
+library's reader was compared with jdai on such files too.
 
-1. table entries for datasets at any depth, and replacement records for them;
-2. slices of uncompressed arrays;
-3. growing, as above;
-4. adding a member without writing the file again (room before the object's `}` and in the table);
-
-A full rewrite goes into a new file that is then renamed (jdai since 9be4d9c), so a crash does not lose
-the original.
-
-Until 4 exists, new objects are kept in memory, compressed, and written at flush or close.
+A full rewrite goes into a new file that is then renamed, so a crash does not lose the original. A crash
+while an array grows can leave its last, partly filled tiles unreadable.
 
 ## 8. Order of work
 
 1. Done: a layer between the API and the HDF5 object code; HDF5 files behave as before.
 2. Done: reading groups, attributes, links, types, slices.
 3. Creating files, and changing values.
-4. Growing, adding members, repack.
+4. Growing, adding members, repack (done in jdai, to be used here).
 5. Copying between the two formats.
 
 Tests: `tests/test_jdata.py` writes files byte by byte from the specifications and reads them;
