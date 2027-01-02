@@ -32,6 +32,8 @@ dependencies.
 
 - No SZIP filter, external raw data files (`H5Pset_external`), VAX floats or the reference types
   that came with HDF5 1.12. A chunk of a filter that is not available is an error, not raw data.
+- Groups that store their links compressed (a filter set on the group itself, which is rare) cannot
+  be read; opening a link in one is an error.
 - 128-bit and 80-bit floats are read as `double`, the precision they are converted through.
 - No parallel (MPI) I/O and no SWMR mode, and files are not locked: other programs must not
   write a file at the same time.
