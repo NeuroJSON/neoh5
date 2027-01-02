@@ -71,6 +71,8 @@ def text(v):
     if v.dtype == object:
         f = [x.decode() if isinstance(x, bytes) else x for x in v.ravel()]
         return np.array(f + [None], dtype=object)[:-1].reshape(v.shape)
+    if isinstance(v, (np.ndarray, np.generic)) and v.dtype.names == ("r", "i"):    # a document has one form for both
+        v = v["r"] + 1j * v["i"]
     return v
 
 
@@ -152,6 +154,8 @@ def one(seed):
                     opt["fillvalue"] = 5
                 if rng.random() < 0.4:
                     opt["maxshape"] = (None,) + v.shape[1:]
+            if v.dtype == PAIR and rng.random() < 0.5:          # the complex type of HDF5 2.0
+                v, opt["native_complex"] = v["r"] + 1j * v["i"], True
             log.append("dataset %s %s %s %s" % (path, v.dtype, v.shape, opt))
             for x in f:
                 x.create_dataset(path, data=v, **opt)

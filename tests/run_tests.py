@@ -236,6 +236,52 @@ def jdata():
     report("a JData file written through the HDF5 API, copied to HDF5, read by libhdf5", good)
 
 
+def jdtypes():
+    """every type a JData file can hold: the same program writes a .pmat and an .h5 file, the first is copied to
+    HDF5, and libhdf5 reads both"""
+    import h5py
+    import numpy as np
+    d = folder("jdtypes")
+    if not build(os.path.join(here, "jdtypes_test.c"), os.path.join(d, "jdtypes" + exe)):
+        return
+    for args in (["a.h5"], ["a.pmat", "copy.h5"]):
+        rc, text = call([os.path.join(d, "jdtypes" + exe)] + args, d)
+        report("all types through the HDF5 API: " + args[0], rc == 0, text if rc else "")
+        if rc:
+            return
+    wrong = []
+
+    def same(x, y, member=False):
+        if isinstance(x, h5py.Empty) or isinstance(y, h5py.Empty):
+            return isinstance(x, h5py.Empty) and isinstance(y, h5py.Empty)
+        x, y = np.asarray(x), np.asarray(y)
+        if x.dtype.names:
+            return x.dtype.names == y.dtype.names and all(same(x[n], y[n], True) for n in x.dtype.names)
+        if x.shape != y.shape or x.dtype.newbyteorder("=") != y.dtype.newbyteorder("="):
+            return False
+        if not member and h5py.check_enum_dtype(x.dtype) != h5py.check_enum_dtype(y.dtype):
+            return False                        # (records keep an enumeration's numbers only)
+        return all(np.array_equal(u, v) for u, v in zip(x.ravel(), y.ravel())) if x.dtype.hasobject else np.array_equal(x, y)
+
+    with h5py.File(os.path.join(d, "a.h5"), "r") as f, h5py.File(os.path.join(d, "copy.h5"), "r") as h:
+        for name in ["/"] + list(f) + ["group"]:
+            x, y = f[name], h["c" if name == "/" else "c/" + name]
+            if sorted(x.attrs) != sorted(y.attrs):
+                wrong.append("attributes of %s: %s, not %s" % (name, sorted(y.attrs), sorted(x.attrs)))
+                continue
+            wrong += ["attribute %s of %s: %r, not %r" % (k, name, y.attrs[k], x.attrs[k]) for k in x.attrs if not same(x.attrs[k], y.attrs[k])]
+            if isinstance(x, h5py.Dataset):
+                if not same(x[()], y[()]):
+                    wrong.append("%s: %r %r, not %r %r" % (name, y.dtype, y[()], x.dtype, x[()]))
+                base = x.id.get_type()                  # (the dimensions of an array type follow those of the dataset)
+                more = base.get_array_dims() if isinstance(base, h5py.h5t.TypeArrayID) else ()
+                if x.maxshape + more != y.maxshape if x.shape is not None else y.shape is not None:
+                    wrong.append("%s grows to %s, not %s" % (name, y.maxshape, x.maxshape))
+        if sorted(f) != sorted(h["c"]):
+            wrong.append("members: %s" % (set(f) ^ set(h["c"])))
+    report("all types in a JData file, read by libhdf5 from a copy", not wrong, "\n".join(wrong)[:4000])
+
+
 def codec():
     """the compression code: its streams read with zlib and zstd, and theirs of every kind read with it"""
     import zlib
@@ -315,7 +361,7 @@ jobs = [corpus,
         lambda: python("JData files written and changed", "test_jdwrite.py", os.path.join(work, "jw")),
         lambda: python("features beyond the corpus", "test_features.py", os.path.join(work, "f")),
         lambda: python("old forms, damaged chunks, limits", "test_formats.py", os.path.join(work, "o")),
-        compat, lambda: api("values"), lambda: api("objects"), lambda: api("convert"), identifiers, native, codec, jdata, damage]
+        compat, lambda: api("values"), lambda: api("objects"), lambda: api("convert"), identifiers, native, codec, jdata, jdtypes, damage]
 
 
 def guarded(job):

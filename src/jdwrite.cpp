@@ -108,7 +108,7 @@ static const u64 kSlot = 1ull << kSlotBits;
 static const u64 kOwn = LIMIT(32768, 256);                      // blocks from this size on are allocated one by one
 static const u64 kInFile = LIMIT(8u << 20, 512);                // arrays from this size on go to the file at once
 static const u64 kCopy = LIMIT(4096, 64);                      // smaller values are copied into the text around them
-static const u64 kLimit = LIMIT(256u << 20, 20000);               // more than this in memory goes to the file
+static const u64 kLimit = LIMIT(256u << 20, 2000);               // more than this in memory goes to the file
 
 struct JWriter {
     struct Slot {
@@ -1416,8 +1416,13 @@ struct Emit {
                 }
             });
         }
-        if (!d.fill.empty() && (k == K_NUM || k == K_BOOL)) {
+        if (!d.fill.empty() && (k == K_NUM || k == K_BOOL || k == K_CPX)) {
             setting(i, f, ":default", [&](Emit & e) {
+                if (k == K_CPX) {
+                    e.head(markOf(partOf(t)), std::vector<u64>(1, 2));
+                    e.raw(d.fill.data(), d.fill.size());
+                    return;
+                }
                 e.b(k == K_BOOL ? 'U' : markOf(t));
                 e.raw(d.fill.data(), d.fill.size());
             });
@@ -1660,9 +1665,9 @@ struct Emit {
             }
         }
     }
-    bool untouched(u64 a, u64 e) const {
-        const auto it = w.touched.lower_bound(a);
-        return it == w.touched.end() || *it >= e;
+    bool untouched(u64 a, u64 e) const {            // the address of T, F and Z is where they end
+        const auto it = w.touched.upper_bound(a);
+        return it == w.touched.end() || *it > e;
     }
     void object(u64 addr, const std::string& path) {
         const NodeP n = f->node(addr);

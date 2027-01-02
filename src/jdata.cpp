@@ -987,6 +987,12 @@ JArrayP Doc::annotated(Ref, const std::string& path, Fields& m, int depth) {
             if (k == ":default" && isNum(c.m) && !cpx) {
                 b.need(c.at, width(c.m));
                 a->fill = converted(*markType(c.m), b.p + c.at, el->cls == T_ENUM ? *el->base : *el, 1);
+            } else if (k == ":default" && cpx && c.m == '[') {      // real and imaginary part
+                const Head h = b.head(c.at);
+                if (isNum(h.type) && h.count == 2) {
+                    b.need(h.data, 2 * width(h.type));
+                    a->fill = converted(*markType(h.type), b.p + h.data, *el, 2);
+                }
             }
             return 0;
         });
