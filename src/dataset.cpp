@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-3-Clause OR GPL-3.0-or-later
  */
 #include "nh5.hpp"
+#include "jdata.hpp"
 #include <algorithm>
 #include <atomic>
 #include <thread>
@@ -504,6 +505,10 @@ Dataset::Dataset(const NodeP& n) : node(n) {
 }
 
 void Dataset::load() {
+    if (node->jd) {
+        jdLoad(*this);
+        return;
+    }
     File* f = node->f;
     Msg* m = node->find(M_SPACE);
     if (!m) {
@@ -688,6 +693,12 @@ void Dataset::loadChunks() {
         return;
     }
     loaded = true;
+    if (node->jd) {
+        if (node->jd->places) {
+            node->jd->places(chunks);
+        }
+        return;
+    }
     File* f = node->f;
     int r = space.rank();
     u64 cb = chunkBytes();
@@ -1158,6 +1169,10 @@ void Dataset::read(const Type& mt, const Shape& fsel, const Shape& msel, void* v
         virtualIO(mt, fsel, msel, buf, false);
         return;
     }
+    JArray* const jd = node->jd.get();
+    if (jd) {
+        jdReady(*this);
+    }
     int r = space.rank();
     MemMap mm(msel);
     std::vector<u64> bs, bc;
@@ -1247,13 +1262,18 @@ void Dataset::read(const Type& mt, const Shape& fsel, const Shape& msel, void* v
     }
 
     // chunked
-    loadChunks();
+    if (!jd) {
+        loadChunks();
+    }
     u64 cbytes = chunkBytes();
     std::vector<u64> grid(r);
     for (int d = 0; d < r; d++) {
         grid[d] = (space.dims[d] + st.cdims[d] - 1) / st.cdims[d];
     }
     auto getChunk = [&](const std::vector<u64>& sc, Bytes & tmp) -> const u8* {
+        if (jd) {
+            return jd->tile(sc, tmp) ? tmp.data() : nullptr;
+        }
         auto it = chunks.find(sc);
         if (it == chunks.end() || it->second.addr == UNDEF) {
             return nullptr;

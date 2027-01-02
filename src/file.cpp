@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-3-Clause OR GPL-3.0-or-later
  */
 #include "nh5.hpp"
+#include "jdata.hpp"
 #include <cstdarg>
 #include <cstdio>
 #include <algorithm>
@@ -295,6 +296,9 @@ bool isHDF5(const std::string& p) {
     fclose(fp);
     return ok;
 }
+bool canOpen(const std::string& p) {
+    return isHDF5(p) || isJData(p);
+}
 
 File::~File() {
     try {
@@ -336,6 +340,12 @@ FileP File::open(const std::string& p, bool rw) {
         fail("cannot open file '%s'", p.c_str());
     }
     mapFile(f.get());
+    if (!isHDF5(p) && jdOpen(f.get())) {
+        if (rw) {
+            fail("'%s' is a JData file, which can only be read so far", p.c_str());
+        }
+        return f;
+    }
     u64 fsz = f->fileSize();
     u8 b[8];
     u64 pos = 0;
@@ -664,6 +674,9 @@ NodeP File::node(u64 addr) {
     if (it != nodes.end()) {
         return it->second;
     }
+    if (jd) {
+        return jdNode(this, addr);
+    }
     if (addr == UNDEF || addr >= eof + (1ull << 40)) {
         fail("invalid object address");
     }
@@ -910,6 +923,9 @@ struct GCol {
 };
 
 Bytes File::gget(u64 col, u32 idx) {
+    if (jd) {
+        return jdHeap(this, col, idx);
+    }
     std::lock_guard<std::mutex> lk(gmtx);
     if (col == gcol && !gbuf.empty()) {     // collection still being written
         Rd r(gbuf.data(), gused, so, sl);

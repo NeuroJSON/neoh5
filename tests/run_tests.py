@@ -206,6 +206,28 @@ def native():
     report("the native API's file, read by libhdf5", good)
 
 
+def jdata():
+    """JData documents (.pmat), read by the Python module and by an HDF5 program, which also copies one"""
+    import h5py
+    import numpy as np
+    d = folder("jdata")
+    python("JData files", "test_jdata.py", d)
+    if not build(os.path.join(here, "jdata_test.c"), os.path.join(d, "jdata" + exe)):
+        return
+    rc, text = call([os.path.join(d, "jdata" + exe), "api.pmat", "copy.h5"], d)
+    report("JData files through the HDF5 API", rc == 0, text if rc else "")
+    if rc:
+        return
+    x = np.arange(70.0).reshape(10, 7)
+    with h5py.File(os.path.join(d, "copy.h5"), "r") as h:
+        c = h["c"]
+        good = (np.array_equal(c["rows"][()], x) and np.array_equal(c["cols"][()], x) and np.array_equal(c["tiles"][()], x)
+                and c["tiles"].chunks == (4, 3) and c["tiles"].compression == "gzip" and c["rows"].attrs["unit"] == "mm"
+                and c["text"].asstr()[()] == "h\u00e9" and list(c["words"].asstr()) == ["a", "bcd"] and c["yes"][()] and c["link"][1, 1] == 8
+                and c["rec"]["id"].tolist() == [1, 2] and c["rec"]["name"].tolist() == [b"ab", b"c"])
+    report("a JData file copied to HDF5, read by libhdf5", good)
+
+
 def codec():
     """the compression code: its streams read with zlib and zstd, and theirs of every kind read with it"""
     import zlib
@@ -283,7 +305,7 @@ jobs = [corpus,
         lambda: python("write: NeoH5 files read by libhdf5", "test_write.py", os.path.join(work, "w")),
         lambda: python("features beyond the corpus", "test_features.py", os.path.join(work, "f")),
         lambda: python("old forms, damaged chunks, limits", "test_formats.py", os.path.join(work, "o")),
-        compat, lambda: api("values"), lambda: api("objects"), lambda: api("convert"), identifiers, native, codec, damage]
+        compat, lambda: api("values"), lambda: api("objects"), lambda: api("convert"), identifiers, native, codec, jdata, damage]
 
 
 def guarded(job):

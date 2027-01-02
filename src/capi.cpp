@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-3-Clause OR GPL-3.0-or-later
  */
 #include "handles.hpp"
+#include "jdata.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <algorithm>
@@ -415,6 +416,10 @@ int nh5_close(nh5_t h) {
     release(h);
     return 0;
     NH5_CATCH("nh5_close", -1)
+}
+
+int nh5_is_jdata(const char* path) {
+    return isJData(path) ? 1 : 0;
 }
 
 int nh5_is_hdf5(const char* path) {
@@ -1027,7 +1032,7 @@ int nh5_layout(nh5_t h, uint64_t* chunk) {
         for (size_t i = 0; i < e->ds->st.cdims.size(); i++) {
             chunk[i] = e->ds->st.cdims[i];
         }
-    return e->ds->st.cls;
+    return e->node->jd && !e->node->jd->chunked ? 1 : e->ds->st.cls;
     NH5_CATCH("nh5_layout", -1)
 }
 

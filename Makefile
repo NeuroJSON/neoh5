@@ -22,7 +22,7 @@ ifneq (,$(findstring NT,$(UNAME)))
   LDFLAGS += -static
 endif
 
-SRC  = src/file.cpp src/dtype.cpp src/space.cpp src/group.cpp src/filters.cpp src/dataset.cpp src/virtual.cpp src/capi.cpp src/h5api.cpp
+SRC  = src/file.cpp src/dtype.cpp src/space.cpp src/group.cpp src/filters.cpp src/dataset.cpp src/virtual.cpp src/jdata.cpp src/capi.cpp src/h5api.cpp
 JDAI = src/jdai/deflate.cpp src/jdai/threads.cpp src/jdai/zstd.cpp
 
 OBJ = $(SRC:src/%.cpp=build/%.o) $(JDAI:src/%.cpp=build/%.o)
@@ -30,7 +30,7 @@ TOOLS = bin/nh5ls
 
 all: lib/libneoh5.a $(SHLIB) $(TOOLS)
 
-build/%.o: src/%.cpp src/nh5.hpp src/handles.hpp include/neoh5.h include/neoh5_hdf5.h $(wildcard src/jdai/*.hpp src/jdai/include/jdai/*.hpp)
+build/%.o: src/%.cpp src/nh5.hpp src/handles.hpp src/jdata.hpp include/neoh5.h include/neoh5_hdf5.h $(wildcard src/jdai/*.hpp src/jdai/include/jdai/*.hpp)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 

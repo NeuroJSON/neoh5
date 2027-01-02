@@ -383,6 +383,9 @@ struct Link {
     u8 cset = 0;
 };
 
+struct JFile;                   // a JData document, and an array in one: jdata.hpp
+struct JArray;
+
 struct Node {
     File* f;
     u64 addr;
@@ -396,6 +399,7 @@ struct Node {
     bool fresh = false;                         // created but not linked yet
     bool lcached = false;                       // link listing cache
     std::vector<Link> lcache;
+    std::shared_ptr<JArray> jd;                 // a dataset of a JData document
     std::map<std::string, std::pair<u64, u64> > spilled;   // attribute -> its (addr, size) in dense storage
     explicit Node(File* f_, u64 a) : f(f_), addr(a) {}
     Msg* find(u16 type, int nth = 0);
@@ -569,6 +573,7 @@ struct File : std::enable_shared_from_this<File> {
     bool sbdirty = false;
     u64 eofSaved = UNDEF;         // end-of-file last written to the superblock
     u64 userblock = 0;
+    std::shared_ptr<JFile> jd;    // a JData document, not an HDF5 file
     std::vector<std::pair<u32, u64> > shared;             // shared message table: (message types, heap)
 
     std::map<u64, NodeP> nodes;              // open/parsed object headers
@@ -610,6 +615,7 @@ struct File : std::enable_shared_from_this<File> {
 typedef std::shared_ptr<File> FileP;
 
 bool isHDF5(const std::string& p);
+bool canOpen(const std::string& p);                       // HDF5, or a JData document
 FileP openFile(const std::string& path, bool rw);         // or the one already open
 /* a file named in f, looked for in the directories of prefix, then that of f; null: not found */
 FileP findLinked(File* f, const std::string& name, const std::string& prefix);

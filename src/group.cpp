@@ -11,6 +11,7 @@
  * SPDX-License-Identifier: BSD-3-Clause OR GPL-3.0-or-later
  */
 #include "nh5.hpp"
+#include "jdata.hpp"
 #include <cstdlib>
 #include <algorithm>
 
@@ -1088,7 +1089,7 @@ FileP findLinked(File* f, const std::string& given, const std::string& prefix) {
     }
     tries.push_back(name);
     for (size_t i = 0; i < tries.size(); i++) {
-        if (!isHDF5(tries[i])) {
+        if (!canOpen(tries[i])) {
             continue;
         }
         if (f->rw) {              // as the file with the link was opened, if the target allows it

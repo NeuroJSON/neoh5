@@ -118,6 +118,7 @@ NH5API nh5_t nh5_open(const char* path, const char* mode);
 NH5API int nh5_flush(nh5_t file);
 NH5API int nh5_close(nh5_t h);                        /* any handle */
 NH5API int nh5_is_hdf5(const char* path);
+NH5API int nh5_is_jdata(const char* path);            /* a JData document in BJData (.pmat), which nh5_open reads too */
 NH5API int nh5_kind(nh5_t h);
 
 /* ---- tree */

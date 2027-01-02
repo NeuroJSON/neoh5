@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-3-Clause OR GPL-3.0-or-later
  */
 #include "handles.hpp"
+#include "jdata.hpp"
 #include "../include/neoh5_hdf5.h"
 #include <cstdlib>
 #include <algorithm>
@@ -986,6 +987,10 @@ hid_t H5Dget_create_plist(hid_t did) {
     PList p;
     p.dc.layout = d.st.cls;
     p.chunk = d.st.cdims;
+    if (d.node->jd && !d.node->jd->chunked) {
+        p.dc.layout = 1;
+        p.chunk.clear();
+    }
     p.dc.filters = d.filters;
     p.dc.vmaps = d.vmaps;
     p.dc.alloct = d.alloct;
@@ -1167,7 +1172,7 @@ herr_t H5Drefresh(hid_t id) {
     H5_END(-1)
 }
 static std::vector<std::pair<std::vector<u64>, Chunk> > chunkList(Dataset& d) {
-    if (d.st.cls != 2) {
+    if (d.st.cls != 2 || (d.node->jd && !d.node->jd->chunked)) {
         fail("dataset is not chunked");
     }
     d.loadChunks();
@@ -1264,6 +1269,9 @@ herr_t H5Dread_chunk(hid_t did, hid_t, const hsize_t* off, uint32_t* filters, vo
     auto it = d.chunks.find(scaledOf(d, off));
     if (it == d.chunks.end()) {
         fail("chunk is not allocated");
+    }
+    if (d.node->jd) {
+        fail("the chunks of a JData file are not stored as in HDF5");
     }
     e->file->read(it->second.addr, buf, (size_t)it->second.size);
     if (filters) {
@@ -3331,9 +3339,16 @@ static NodeP copyNode(File* sf, NodeP src, File* df, unsigned flags, std::map<u6
         case N_DATASET: {
             DatasetP d = datasetOf(sf, src);
             DCreate opt;
-            opt.layout = d->st.cls;
-            opt.chunk = d->st.cdims;
-            opt.filters = d->filters;
+            const bool raw = !d->node->jd;               // else chunks are not as HDF5 stores them
+            if (raw || d->node->jd->chunked) {
+                opt.layout = d->st.cls;
+                opt.chunk = d->st.cdims;
+            }
+            for (size_t i = 0; i < d->filters.size(); i++) {
+                if (raw || filterAvail(d->filters[i].id)) {
+                    opt.filters.push_back(d->filters[i]);
+                }
+            }
             opt.rawfilters = true;
             opt.vmaps = d->vmaps;
             if (d->fillset && !d->fill.empty()) {
@@ -3355,7 +3370,7 @@ static NodeP copyNode(File* sf, NodeP src, File* df, unsigned flags, std::map<u6
             DatasetP nd = createDataset(df, mt, d->space, opt, dn);
             done[src->addr] = dn->addr;
             if (d->space.npoints() && d->st.cls != 3) {      // a virtual dataset stays one
-                if (d->st.cls == 2 && !ft->hasvlen()) {      // raw chunk copy
+                if (raw && d->st.cls == 2 && !ft->hasvlen()) {      // raw chunk copy
                     d->loadChunks();
                     for (auto c = d->chunks.begin(); c != d->chunks.end(); ++c) {
                         Bytes b(c->second.size);
