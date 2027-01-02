@@ -116,6 +116,11 @@ def _ck(v):
     return v
 
 
+def _name(s):
+    """a name for the library; one that is not UTF-8 is kept as keys() gave it"""
+    return s.encode(errors="surrogateescape")
+
+
 def _u64(seq):
     if seq is None:
         return None
@@ -300,7 +305,7 @@ class _Attrs:
         for i in range(n):
             b = C.create_string_buffer(65536)
             lib.nh5_attr_name(self._h, i, b, 65536)
-            out.append(b.value.decode())
+            out.append(b.value.decode(errors="surrogateescape"))
         return out
 
     def __iter__(self):
@@ -310,7 +315,7 @@ class _Attrs:
         return k in self.keys()
 
     def __getitem__(self, k):
-        a = _ck(lib.nh5_attr(self._h, k.encode()))
+        a = _ck(lib.nh5_attr(self._h, _name(k)))
         try:
             v = _read(a)
             return v[()] if v.ndim == 0 else v
@@ -324,12 +329,12 @@ class _Attrs:
         t = _type_for(a.dtype)
         buf, keep = _tobuf(a, a.dtype)
         try:
-            _ck(lib.nh5_attr_write(self._h, k.encode(), t, a.ndim, _u64(a.shape), buf.ctypes.data_as(C.c_void_p)))
+            _ck(lib.nh5_attr_write(self._h, _name(k), t, a.ndim, _u64(a.shape), buf.ctypes.data_as(C.c_void_p)))
         finally:
             lib.nh5_close(t)
 
     def __delitem__(self, k):
-        _ck(lib.nh5_attr_delete(self._h, k.encode()))
+        _ck(lib.nh5_attr_delete(self._h, _name(k)))
 
 
 class _Node:
@@ -438,7 +443,7 @@ class Datatype(_Node):
 
 class Group(_Node):
     def __getitem__(self, path):
-        h = _ck(lib.nh5_get(self.id, path.encode()))
+        h = _ck(lib.nh5_get(self.id, _name(path)))
         k = lib.nh5_kind(h)
         nm = path if path.startswith("/") else (self.name.rstrip("/") + "/" + path)
         if k == 2:
@@ -451,7 +456,7 @@ class Group(_Node):
         raise KeyError(path)
 
     def __contains__(self, path):
-        return lib.nh5_exists(self.id, path.encode()) == 1
+        return lib.nh5_exists(self.id, _name(path)) == 1
 
     def keys(self):
         n = _ck(lib.nh5_nchildren(self.id))
@@ -470,7 +475,7 @@ class Group(_Node):
         return iter(self.keys())
 
     def create_group(self, path):
-        return Group(_ck(lib.nh5_mkgroup(self.id, path.encode())), path)
+        return Group(_ck(lib.nh5_mkgroup(self.id, _name(path))), path)
 
     def create_dataset(self, path, shape=None, dtype=None, data=None, chunks=None, maxshape=None,
                        compression=None, shuffle=False, fletcher32=False, fillvalue=None, layout=-1,
@@ -502,7 +507,7 @@ class Group(_Node):
         if maxshape is not None:
             mx = _u64([2**64 - 1 if m is None else m for m in maxshape])
         try:
-            h = _ck(lib.nh5_create(self.id, path.encode(), t, len(shape), _u64(shape), mx, C.byref(o)))
+            h = _ck(lib.nh5_create(self.id, _name(path), t, len(shape), _u64(shape), mx, C.byref(o)))
         finally:
             lib.nh5_close(t)
         d = Dataset(h, path)
@@ -545,7 +550,7 @@ class Group(_Node):
         mx = None if maxshape is None else _u64([2**64 - 1 if m is None else m for m in maxshape])
         t = _type_for(dt)
         try:
-            h = _ck(lib.nh5_create_virtual(self.id, path.encode(), t, len(shape), _u64(shape), mx,
+            h = _ck(lib.nh5_create_virtual(self.id, _name(path), t, len(shape), _u64(shape), mx,
                                            None if fv is None else fv.ctypes.data, len(sources), v))
         finally:
             lib.nh5_close(t)
@@ -555,7 +560,7 @@ class Group(_Node):
         self.create_dataset(path, data=data)
 
     def __delitem__(self, path):
-        _ck(lib.nh5_unlink(self.id, path.encode()))
+        _ck(lib.nh5_unlink(self.id, _name(path)))
 
 
 class File(Group):
