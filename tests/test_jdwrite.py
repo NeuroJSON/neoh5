@@ -235,12 +235,14 @@ def one(seed):
                 return "%s\n    after a flush: %s" % ("\n    ".join(log[-25:]), r)
         else:
             log.append("close and open")
+            o = d = None                            # an object in use keeps its file open
             for x in f:
                 x.close()
             r = check(p, q)
             if r:
                 return "%s\n    %s" % ("\n    ".join(log[-25:]), r)
             f = [neoh5.File(p, "r+"), neoh5.File(q, "r+")]
+    o = d = None                                    # (and Windows does not delete an open file)
     for x in f:
         x.close()
     r = check(p, q)
