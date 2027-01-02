@@ -104,6 +104,7 @@ _sig("nh5_attr_write", C.c_int, H, C.c_char_p, H, C.c_int, U64P, C.c_void_p)
 _sig("nh5_attr_delete", C.c_int, H, C.c_char_p)
 _sig("nh5_reclaim", C.c_int, H, C.c_void_p, C.c_uint64)
 _sig("nh5_set_threads", None, C.c_int)
+_sig("nh5_set_cache", None, C.c_uint64)
 
 I8, U8, I16, U16, I32, U32, I64, U64, F32, F64, VSTR = [(3 << 40) | k for k in range(1, 12)]
 
@@ -503,7 +504,7 @@ class Group(_Node):
         o.shuffle, o.fletcher32 = int(bool(shuffle)), int(bool(fletcher32))
         fv = None
         if fillvalue is not None:
-            fv = np.array(fillvalue, dtype=dt)
+            fv = np.array(fillvalue, dtype=dt.newbyteorder("="))      # files made here are in native order
             o.fill = fv.ctypes.data
         mx = None
         if maxshape is not None:
@@ -548,7 +549,7 @@ class Group(_Node):
             o.src_rank, o.src_dims = len(extent), _u64([1 if n is None else n for n in extent])
             o.src_start, o.src_count, o.src_stride = slab(part, extent)
         dt = np.dtype(dtype)
-        fv = None if fillvalue is None else np.array(fillvalue, dtype=dt)
+        fv = None if fillvalue is None else np.array(fillvalue, dtype=dt.newbyteorder("="))
         mx = None if maxshape is None else _u64([2**64 - 1 if m is None else m for m in maxshape])
         t = _type_for(dt)
         try:
